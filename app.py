@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import (
@@ -27,22 +28,21 @@ st.set_page_config(page_title="NCAA D1 CBB Predictor", layout="wide")
 
 
 # ---------------------------------------------------------------------------
-# Cached Data & Model Loaders
+# Cached Data, ESPN Scoreboard & Model Loaders
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=21600, show_spinner="Downloading SportsDataverse seasons...")
 def get_raw_data(seasons: tuple[int, ...]) -> pd.DataFrame:
     return load_seasons(list(seasons))
 
 
-@st.cache_data(ttl=21600, show_spinner="Loading NCAA D1 schedule...")
-def load_mbb_schedule(season: int) -> pd.DataFrame:
+@st.cache_data(ttl=21600, show_spinner="Loading backup schedule...")
+def load_sdv_schedule(season: int) -> pd.DataFrame:
     url = (
         "https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
         f"espn_mens_college_basketball_schedules/mbb_schedule_{season}.parquet"
     )
     sched = pd.read_parquet(url)
 
-    # Normalize tip-off timestamp and slate date to US Eastern Time
     if "game_date_time" in sched.columns:
         dt = pd.to_datetime(sched["game_date_time"], errors="coerce", utc=True)
         sched["tipoff_et"] = dt.dt.tz_convert("America/New_York")
@@ -59,13 +59,135 @@ def load_mbb_schedule(season: int) -> pd.DataFrame:
     away_id_col = "away_id" if "away_id" in sched.columns else "away_team_id"
     sched["home_id_int"] = pd.to_numeric(sched[home_id_col], errors="coerce").astype("Int64")
     sched["away_id_int"] = pd.to_numeric(sched[away_id_col], errors="coerce").astype("Int64")
-
-    if "neutral_site" in sched.columns:
-        sched["is_neutral"] = sched["neutral_site"].fillna(False).astype(bool)
-    else:
-        sched["is_neutral"] = False
-
+    sched["is_neutral"] = (
+        sched["neutral_site"].fillna(False).astype(bool) if "neutral_site" in sched.columns else False
+    )
     return sched
+
+
+def _parse_espn_home_spread(odds_obj: dict, home_abbr: str, away_abbr: str) -> float | None:
+    """Extract home-team spread from ESPN odds (negative = home team favored)."""
+    raw_spread = odds_obj.get("spread")
+    if raw_spread is None:
+        return None
+    try:
+        spread_val = float(raw_spread)
+    except (TypeError, ValueError):
+        return None
+
+    # Cross-check sign against ESPN's details string (e.g., "TENN -6.5" or "UK -3.5")
+    details = str(odds_obj.get("details") or "").strip().upper()
+    if details and details != "EVEN" and spread_val != 0:
+        parts = details.split()
+        if len(parts) >= 2:
+            fav_abbr = parts[0]
+            if fav_abbr == away_abbr.upper() and spread_val < 0:
+                spread_val = abs(spread_val)
+            elif fav_abbr == home_abbr.upper() and spread_val > 0:
+                spread_val = -abs(spread_val)
+
+    return spread_val
+
+
+@st.cache_data(ttl=900, show_spinner="Fetching live ESPN scoreboard & spreads...")
+def fetch_espn_scoreboard(slate_date) -> tuple[list[dict], str | None]:
+    """
+    Pull all D1 games, live/final scores, and pre-game spreads for a given date
+    directly from ESPN's public scoreboard JSON endpoint (cached 15 min).
+    """
+    date_str = slate_date.strftime("%Y%m%d")
+    url = (
+        "https://site.api.espn.com/apis/site/v2/sports/basketball/"
+        "mens-college-basketball/scoreboard"
+    )
+    params = {"dates": date_str, "groups": "50", "limit": "500"}
+
+    try:
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+    except requests.RequestException as exc:
+        return [], f"ESPN scoreboard unavailable: {exc}"
+
+    games_out: list[dict] = []
+    for ev in payload.get("events", []):
+        comp = (ev.get("competitions") or [{}])[0]
+        competitors = comp.get("competitors", [])
+        if len(competitors) < 2:
+            continue
+
+        home_c = next((c for c in competitors if c.get("homeAway") == "home"), None)
+        away_c = next((c for c in competitors if c.get("homeAway") == "away"), None)
+        if not home_c or not away_c:
+            continue
+
+        home_team = home_c.get("team", {})
+        away_team = away_c.get("team", {})
+
+        try:
+            home_id = int(home_team["id"])
+            away_id = int(away_team["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        home_abbr = home_team.get("abbreviation", "")
+        away_abbr = away_team.get("abbreviation", "")
+        neutral_site = bool(comp.get("neutralSite", False))
+
+        # Tip-off timestamp & game state
+        raw_dt = pd.to_datetime(ev.get("date"), errors="coerce", utc=True)
+        tipoff_et = raw_dt.tz_convert("America/New_York") if pd.notna(raw_dt) else pd.NaT
+
+        status_type = comp.get("status", {}).get("type", {})
+        state = status_type.get("state", "pre")  # "pre", "in", or "post"
+        short_detail = status_type.get("shortDetail", "")
+
+        if state in ("in", "post"):
+            away_score = away_c.get("score", "")
+            home_score = home_c.get("score", "")
+            status_display = f"{away_score}-{home_score} ({short_detail})"
+        else:
+            status_display = (
+                tipoff_et.strftime("%I:%M %p ET").lstrip("0")
+                if pd.notna(tipoff_et)
+                else (short_detail or "Scheduled")
+            )
+
+        # Odds block (present on pre-game and live matchups)
+        odds_list = comp.get("odds") or []
+        home_point = None
+        over_under = None
+        provider = ""
+
+        if odds_list:
+            first_odds = odds_list[0]
+            home_point = _parse_espn_home_spread(first_odds, home_abbr, away_abbr)
+            ou_raw = first_odds.get("overUnder")
+            if ou_raw is not None:
+                try:
+                    over_under = float(ou_raw)
+                except (TypeError, ValueError):
+                    over_under = None
+            provider = first_odds.get("provider", {}).get("name", "ESPN")
+
+        games_out.append(
+            {
+                "game_id": ev.get("id"),
+                "home_id": home_id,
+                "away_id": away_id,
+                "home_abbr": home_abbr,
+                "away_abbr": away_abbr,
+                "neutral_site": neutral_site,
+                "tipoff_et": tipoff_et,
+                "state": state,
+                "status_display": status_display,
+                "home_point": home_point,
+                "over_under": over_under,
+                "provider": provider,
+            }
+        )
+
+    return games_out, None
 
 
 @st.cache_resource(ttl=21600, show_spinner="Engineering features and training models...")
@@ -108,7 +230,6 @@ def build_pipeline_artifacts(
         "log_loss": log_loss(test["home_win"], pred_prob),
     }
 
-    # Refit on all completed historical seasons for live predictions
     all_hist = clean[clean["season"] <= test_season]
     margin_model.fit(all_hist[FEATURES], all_hist["point_margin"])
     win_model.fit(all_hist[FEATURES], all_hist["home_win"])
@@ -117,10 +238,9 @@ def build_pipeline_artifacts(
 
 
 # ---------------------------------------------------------------------------
-# Prediction & UI Helpers
+# Prediction, Market Edge & UI Helpers
 # ---------------------------------------------------------------------------
 def prob_to_american_odds(prob: float) -> str:
-    """Convert win probability into fair American moneyline odds."""
     p = min(max(prob, 0.001), 0.999)
     if p >= 0.5:
         return f"{int(round(-100 * p / (1 - p)))}"
@@ -134,6 +254,41 @@ def format_spread_text(home_name: str, away_name: str, pred_spread: float) -> st
     return f"{fav} -{abs(pred_spread):.1f}"
 
 
+def format_market_and_edge(
+    home_name: str, away_name: str, pred_spread: float, home_pt: float | None
+) -> tuple[str, str, float]:
+    """
+    Format ESPN's current spread and compute the model's edge against it.
+    Returns (current_spread_str, edge_label_str, abs_edge_pts).
+    """
+    if home_pt is None:
+        return "—", "—", 0.0
+
+    if abs(home_pt) < 0.05:
+        mkt_str = "PK"
+    elif home_pt < 0:
+        mkt_str = f"{home_name} {home_pt:.1f}"
+    else:
+        mkt_str = f"{away_name} -{home_pt:.1f}"
+
+    # Implied Vegas home margin is -home_pt (e.g., Home -6.5 -> +6.5 expected home margin)
+    vegas_home_margin = -home_pt
+    diff = pred_spread - vegas_home_margin
+    abs_edge = abs(diff)
+
+    if abs_edge < 0.1:
+        edge_str = "0.0 pts"
+    elif diff > 0:
+        sign = "+" if home_pt > 0 else ""
+        edge_str = f"{home_name} {sign}{home_pt:.1f} (+{abs_edge:.1f})"
+    else:
+        away_pt = -home_pt
+        sign = "+" if away_pt > 0 else ""
+        edge_str = f"{away_name} {sign}{away_pt:.1f} (+{abs_edge:.1f})"
+
+    return mkt_str, edge_str, abs_edge
+
+
 def predict_matchup_rows(
     h_row: pd.Series,
     a_row: pd.Series,
@@ -141,7 +296,6 @@ def predict_matchup_rows(
     win_model: Pipeline,
     neutral_site: bool,
 ) -> tuple[float, float]:
-    """Return (projected_home_margin, home_win_prob) for two team rating rows."""
     h_elo = float(h_row["elo"])
     a_elo = float(a_row["elo"])
 
@@ -207,7 +361,6 @@ def build_comparison_table(h_row: pd.Series, a_row: pd.Series) -> pd.DataFrame:
 
 
 def render_card(title: str, value_html: str, subtext: str = ""):
-    """Render a responsive metric card that never clips long team names."""
     st.markdown(
         f"""
         <div style="
@@ -242,7 +395,7 @@ with st.sidebar:
     ewm_span = st.slider("Rolling EWMA Span (games)", min_value=5, max_value=20, value=10)
     min_games = st.slider("Min Games Filter (Training)", min_value=3, max_value=10, value=5)
 
-    if st.button("Refresh Latest Data", use_container_width=True):
+    if st.button("Refresh Latest Data & Lines", use_container_width=True):
         st.cache_data.clear()
         st.cache_resource.clear()
         st.rerun()
@@ -257,10 +410,9 @@ latest_stats, current_elos, margin_model, win_model, metrics, latest_date = buil
 
 st.caption(
     f"SportsDataverse box scores through {latest_date.strftime('%B %d, %Y')} • "
-    "Pre-game EWMA Four Factors + Elo • Ridge & Logistic Regression"
+    "Live ESPN Scoreboard & Spreads • Pre-game EWMA Four Factors + Elo"
 )
 
-# Filter active-season teams with valid rolling stats
 pool = (
     latest_stats[latest_stats["season"] == current_season]
     .dropna(subset=["roll_off_eff", "roll_def_eff", "roll_efg_pct", "roll_poss"])
@@ -271,14 +423,12 @@ pool["net_eff"] = pool["roll_off_eff"] - pool["roll_def_eff"]
 pool["team_id_int"] = pd.to_numeric(pool["team_id"], errors="coerce").astype("Int64")
 pool = pool.sort_values("team_name").reset_index(drop=True)
 
-# Lookup table keyed by integer ESPN team_id for Today's Games
 ratings_by_id = (
     pool.dropna(subset=["team_id_int"])
     .drop_duplicates(subset=["team_id_int"], keep="last")
     .set_index("team_id_int")
 )
 
-# Disambiguate rare duplicate display names for dropdowns
 name_counts = pool["team_name"].value_counts()
 pool["label"] = pool.apply(
     lambda r: f"{r['team_name']} ({r['team_id']})" if name_counts[r["team_name"]] > 1 else r["team_name"],
@@ -295,164 +445,195 @@ tab_today, tab_matchup, tab_rankings, tab_backtest = st.tabs(
     ["Today's Games", "Matchup Predictor", "Power Rankings", "Backtest Performance"]
 )
 
-# === TAB 1: TODAY'S GAMES ===
+# === TAB 1: TODAY'S GAMES (ESPN SCOREBOARD + MODEL PROJECTIONS) ===
 with tab_today:
     et_today = datetime.now(ZoneInfo("America/New_York")).date()
 
-    try:
-        schedule_df = load_mbb_schedule(current_season)
-    except Exception as exc:
-        st.error(f"Could not load {current_season} schedule from SportsDataverse: {exc}")
-        schedule_df = pd.DataFrame()
-
-    if not schedule_df.empty:
-        valid_dates = schedule_df["slate_date"].dropna()
-        default_date = (
-            et_today
-            if (not valid_dates.empty and valid_dates.min() <= et_today <= valid_dates.max())
-            else (valid_dates.max() if not valid_dates.empty else et_today)
+    c_date, c_search, c_sort = st.columns([1.2, 1.8, 1.2])
+    with c_date:
+        selected_date = st.date_input("Slate Date (ET)", value=et_today)
+    with c_search:
+        team_filter = st.text_input("Filter by team", placeholder="e.g. Tennessee, Duke...")
+    with c_sort:
+        sort_by = st.selectbox(
+            "Sort games by",
+            ["Tip-Off / Status", "Biggest Model Edge", "Closest Spread", "Biggest Spread", "Highest Home Win %"],
         )
 
-        c_date, c_search, c_sort = st.columns([1.2, 1.8, 1.2])
-        with c_date:
-            selected_date = st.date_input("Slate Date (ET)", value=default_date)
-        with c_search:
-            team_filter = st.text_input("Filter by team", placeholder="e.g. Tennessee, Duke...")
-        with c_sort:
-            sort_by = st.selectbox(
-                "Sort games by",
-                ["Tip-Off Time", "Closest Spread", "Biggest Spread", "Highest Home Win %"],
-            )
+    espn_games, espn_err = fetch_espn_scoreboard(selected_date)
+    if espn_err:
+        st.warning(espn_err)
 
-        day_games = schedule_df[schedule_df["slate_date"] == selected_date].copy()
-
-        if day_games.empty:
-            st.info(f"No NCAA D1 games scheduled on {selected_date.strftime('%B %d, %Y')}.")
-        else:
-            projections = []
-            skipped_non_d1 = 0
-
-            for _, g in day_games.iterrows():
-                hid = g["home_id_int"]
-                aid = g["away_id_int"]
-
-                if (
-                    pd.isna(hid)
-                    or pd.isna(aid)
-                    or hid not in ratings_by_id.index
-                    or aid not in ratings_by_id.index
-                ):
-                    skipped_non_d1 += 1
+    # Fallback to SportsDataverse schedule if ESPN scoreboard returned no events
+    if not espn_games:
+        try:
+            sdv_sched = load_sdv_schedule(current_season)
+            day_sdv = sdv_sched[sdv_sched["slate_date"] == selected_date]
+            for _, g in day_sdv.iterrows():
+                if pd.isna(g["home_id_int"]) or pd.isna(g["away_id_int"]):
                     continue
-
-                h_row = ratings_by_id.loc[hid]
-                a_row = ratings_by_id.loc[aid]
-                neutral = bool(g["is_neutral"])
-
-                pred_spread, home_prob = predict_matchup_rows(
-                    h_row, a_row, margin_model, win_model, neutral
-                )
-                away_prob = 1.0 - home_prob
-
                 tip_dt = g["tipoff_et"]
-                tip_str = tip_dt.strftime("%I:%M %p ET").lstrip("0") if pd.notna(tip_dt) else "TBD"
-                matchup_str = (
-                    f"{a_row['team_name']} vs. {h_row['team_name']}"
-                    if neutral
-                    else f"{a_row['team_name']} @ {h_row['team_name']}"
-                )
-
-                projections.append(
+                espn_games.append(
                     {
-                        "_tip_sort": tip_dt
+                        "game_id": g.get("game_id"),
+                        "home_id": int(g["home_id_int"]),
+                        "away_id": int(g["away_id_int"]),
+                        "home_abbr": "",
+                        "away_abbr": "",
+                        "neutral_site": bool(g["is_neutral"]),
+                        "tipoff_et": tip_dt,
+                        "state": "pre",
+                        "status_display": tip_dt.strftime("%I:%M %p ET").lstrip("0")
                         if pd.notna(tip_dt)
-                        else pd.Timestamp.max.tz_localize("America/New_York"),
-                        "_abs_spread": abs(pred_spread),
-                        "Tip-Off (ET)": tip_str,
-                        "Matchup": matchup_str,
-                        "Site": "Neutral" if neutral else "Home",
-                        "Projected Spread": format_spread_text(
-                            h_row["team_name"], a_row["team_name"], pred_spread
-                        ),
-                        "Home Win %": home_prob,
-                        "Away Win %": away_prob,
-                        "Home Fair ML": prob_to_american_odds(home_prob),
-                        "Away Fair ML": prob_to_american_odds(away_prob),
+                        else "Scheduled",
+                        "home_point": None,
+                        "over_under": None,
+                        "provider": "",
                     }
                 )
+        except Exception:
+            pass
 
-            if not projections:
-                st.warning(
-                    f"Found {len(day_games)} game(s) on {selected_date.strftime('%B %d, %Y')}, "
-                    "but none had both teams available in the current D1 ratings table."
-                )
-            else:
-                slate_df = pd.DataFrame(projections)
+    if not espn_games:
+        st.info(f"No NCAA D1 games found on {selected_date.strftime('%B %d, %Y')}.")
+    else:
+        projections = []
+        skipped_non_d1 = 0
 
-                if team_filter.strip():
-                    slate_df = slate_df[
-                        slate_df["Matchup"].str.contains(team_filter.strip(), case=False, na=False)
-                    ]
+        for g in espn_games:
+            hid = g["home_id"]
+            aid = g["away_id"]
 
-                if sort_by == "Tip-Off Time":
-                    slate_df = slate_df.sort_values("_tip_sort", ascending=True)
-                elif sort_by == "Closest Spread":
-                    slate_df = slate_df.sort_values("_abs_spread", ascending=True)
-                elif sort_by == "Biggest Spread":
-                    slate_df = slate_df.sort_values("_abs_spread", ascending=False)
-                elif sort_by == "Highest Home Win %":
-                    slate_df = slate_df.sort_values("Home Win %", ascending=False)
+            if hid not in ratings_by_id.index or aid not in ratings_by_id.index:
+                skipped_non_d1 += 1
+                continue
 
-                k1, k2, k3 = st.columns(3)
-                k1.metric("D1 Games Modeled", len(slate_df))
-                k2.metric(
-                    "Closest Projected Line",
-                    f"{slate_df['_abs_spread'].min():.1f} pts" if not slate_df.empty else "—",
-                )
-                k3.metric(
-                    "Largest Projected Line",
-                    f"{slate_df['_abs_spread'].max():.1f} pts" if not slate_df.empty else "—",
-                )
+            h_row = ratings_by_id.loc[hid]
+            a_row = ratings_by_id.loc[aid]
+            neutral = g["neutral_site"]
 
-                display_cols = [
-                    "Tip-Off (ET)",
-                    "Matchup",
-                    "Site",
-                    "Projected Spread",
-                    "Home Win %",
-                    "Away Win %",
-                    "Home Fair ML",
-                    "Away Fair ML",
+            pred_spread, home_prob = predict_matchup_rows(
+                h_row, a_row, margin_model, win_model, neutral
+            )
+            away_prob = 1.0 - home_prob
+
+            mkt_spread_str, edge_str, abs_edge = format_market_and_edge(
+                h_row["team_name"], a_row["team_name"], pred_spread, g["home_point"]
+            )
+            ou_str = f"{g['over_under']:.1f}" if g["over_under"] is not None else "—"
+
+            matchup_str = (
+                f"{a_row['team_name']} vs. {h_row['team_name']}"
+                if neutral
+                else f"{a_row['team_name']} @ {h_row['team_name']}"
+            )
+            tip_dt = g["tipoff_et"]
+
+            projections.append(
+                {
+                    "_tip_sort": tip_dt
+                    if pd.notna(tip_dt)
+                    else pd.Timestamp.max.tz_localize("America/New_York"),
+                    "_abs_spread": abs(pred_spread),
+                    "_abs_edge": abs_edge,
+                    "Status / Tip (ET)": g["status_display"],
+                    "Matchup": matchup_str,
+                    "Site": "Neutral" if neutral else "Home",
+                    "ESPN Spread": mkt_spread_str,
+                    "Projected Spread": format_spread_text(
+                        h_row["team_name"], a_row["team_name"], pred_spread
+                    ),
+                    "Model Edge": edge_str,
+                    "O/U": ou_str,
+                    "Home Win %": home_prob,
+                    "Away Win %": away_prob,
+                    "Home Fair ML": prob_to_american_odds(home_prob),
+                    "Away Fair ML": prob_to_american_odds(away_prob),
+                }
+            )
+
+        if not projections:
+            st.warning(
+                f"Found {len(espn_games)} game(s) on {selected_date.strftime('%B %d, %Y')}, "
+                "but none had both teams available in the current D1 ratings table."
+            )
+        else:
+            slate_df = pd.DataFrame(projections)
+
+            if team_filter.strip():
+                slate_df = slate_df[
+                    slate_df["Matchup"].str.contains(team_filter.strip(), case=False, na=False)
                 ]
 
-                st.dataframe(
-                    slate_df[display_cols],
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "Tip-Off (ET)": st.column_config.TextColumn(width="small"),
-                        "Matchup": st.column_config.TextColumn(width="large"),
-                        "Site": st.column_config.TextColumn(width="small"),
-                        "Projected Spread": st.column_config.TextColumn(width="medium"),
-                        "Home Win %": st.column_config.NumberColumn(format="%.1%%"),
-                        "Away Win %": st.column_config.NumberColumn(format="%.1%%"),
-                        "Home Fair ML": st.column_config.TextColumn(width="small"),
-                        "Away Fair ML": st.column_config.TextColumn(width="small"),
-                    },
+            if sort_by == "Tip-Off / Status":
+                slate_df = slate_df.sort_values("_tip_sort", ascending=True)
+            elif sort_by == "Biggest Model Edge":
+                slate_df = slate_df.sort_values("_abs_edge", ascending=False)
+            elif sort_by == "Closest Spread":
+                slate_df = slate_df.sort_values("_abs_spread", ascending=True)
+            elif sort_by == "Biggest Spread":
+                slate_df = slate_df.sort_values("_abs_spread", ascending=False)
+            elif sort_by == "Highest Home Win %":
+                slate_df = slate_df.sort_values("Home Win %", ascending=False)
+
+            k1, k2, k3 = st.columns(3)
+            k1.metric("D1 Games Modeled", len(slate_df))
+            k2.metric(
+                "ESPN Spreads Loaded",
+                int((slate_df["ESPN Spread"] != "—").sum()) if not slate_df.empty else 0,
+            )
+            k3.metric(
+                "Largest Model Edge",
+                f"{slate_df['_abs_edge'].max():.1f} pts"
+                if (not slate_df.empty and slate_df["_abs_edge"].max() > 0)
+                else "—",
+            )
+
+            display_cols = [
+                "Status / Tip (ET)",
+                "Matchup",
+                "Site",
+                "ESPN Spread",
+                "Projected Spread",
+                "Model Edge",
+                "O/U",
+                "Home Win %",
+                "Away Win %",
+                "Home Fair ML",
+                "Away Fair ML",
+            ]
+
+            st.dataframe(
+                slate_df[display_cols],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Status / Tip (ET)": st.column_config.TextColumn(width="medium"),
+                    "Matchup": st.column_config.TextColumn(width="large"),
+                    "Site": st.column_config.TextColumn(width="small"),
+                    "ESPN Spread": st.column_config.TextColumn(width="medium"),
+                    "Projected Spread": st.column_config.TextColumn(width="medium"),
+                    "Model Edge": st.column_config.TextColumn(width="medium"),
+                    "O/U": st.column_config.TextColumn(width="small"),
+                    "Home Win %": st.column_config.NumberColumn(format="%.1%%"),
+                    "Away Win %": st.column_config.NumberColumn(format="%.1%%"),
+                    "Home Fair ML": st.column_config.TextColumn(width="small"),
+                    "Away Fair ML": st.column_config.TextColumn(width="small"),
+                },
+            )
+
+            if skipped_non_d1 > 0:
+                st.caption(
+                    f"Skipped {skipped_non_d1} game(s) involving non-D1 or unrated opponents."
                 )
 
-                if skipped_non_d1 > 0:
-                    st.caption(
-                        f"Skipped {skipped_non_d1} game(s) involving non-D1 or unrated opponents."
-                    )
-
-                csv_bytes = slate_df[display_cols].to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    "Download Slate Projections (CSV)",
-                    data=csv_bytes,
-                    file_name=f"cbb_projections_{selected_date}.csv",
-                    mime="text/csv",
-                )
+            csv_bytes = slate_df[display_cols].to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "Download Slate Projections (CSV)",
+                data=csv_bytes,
+                file_name=f"cbb_projections_{selected_date}.csv",
+                mime="text/csv",
+            )
 
 # === TAB 2: SINGLE MATCHUP PREDICTOR ===
 with tab_matchup:
@@ -481,37 +662,75 @@ with tab_matchup:
         away_prob = 1.0 - home_prob
         comp_df = build_comparison_table(h_row, a_row)
 
+        # Check today's ESPN scoreboard to see if these two teams play today
+        today_games, _ = fetch_espn_scoreboard(datetime.now(ZoneInfo("America/New_York")).date())
+        hid_sel = int(h_row["team_id_int"])
+        aid_sel = int(a_row["team_id_int"])
+
+        matched_game = next(
+            (g for g in today_games if g["home_id"] == hid_sel and g["away_id"] == aid_sel),
+            None,
+        )
+        home_pt_today = matched_game["home_point"] if matched_game else None
+
+        # Also check reverse orientation (useful for neutral-site tournaments)
+        if matched_game is None:
+            rev_game = next(
+                (g for g in today_games if g["home_id"] == aid_sel and g["away_id"] == hid_sel),
+                None,
+            )
+            if rev_game is not None:
+                matched_game = rev_game
+                if rev_game["home_point"] is not None:
+                    home_pt_today = -rev_game["home_point"]
+
+        mkt_spread_str, edge_str, _ = format_market_and_edge(
+            h_row["team_name"], a_row["team_name"], pred_spread, home_pt_today
+        )
+
         fav_team = h_row["team_name"] if pred_spread >= 0 else a_row["team_name"]
         spread_num = "PK" if abs(pred_spread) < 0.05 else f"-{abs(pred_spread):.1f}"
 
-        # Compact team font (0.82rem) + clear spread number (1.25rem) so long names never clip
+        # Compact team font (0.82rem) + clear spread number (1.25rem) so long names never cut off
         spread_html = (
             f'<span style="font-size: 0.82rem; font-weight: 600;">{html.escape(fav_team)}</span> '
             f'<span style="font-size: 1.25rem; font-weight: 700;">{spread_num}</span>'
         )
+        mkt_html = (
+            f'<span style="font-size: 0.88rem; font-weight: 600;">{html.escape(mkt_spread_str)}</span>'
+        )
         venue_html = (
-            '<span style="font-size: 0.95rem; font-weight: 600;">Neutral Site</span>'
+            '<span style="font-size: 0.92rem; font-weight: 600;">Neutral Site</span>'
             if neutral_site
-            else f'<span style="font-size: 0.95rem; font-weight: 600;">At {html.escape(h_row["team_name"])}</span>'
+            else f'<span style="font-size: 0.92rem; font-weight: 600;">At {html.escape(h_row["team_name"])}</span>'
         )
 
         st.divider()
-        m1, m2, m3, m4 = st.columns([1.35, 0.95, 0.95, 1.05])
+        m1, m2, m3, m4, m5 = st.columns([1.3, 1.25, 0.9, 0.9, 1.0])
         with m1:
-            render_card("Projected Fair Spread", spread_html, "Point margin projection")
+            render_card("Projected Fair Spread", spread_html, "Model margin line")
         with m2:
+            if home_pt_today is not None:
+                prov = matched_game.get("provider") or "ESPN"
+                mkt_sub = f"Via {prov} • Edge: {edge_str}"
+            elif matched_game is not None:
+                mkt_sub = f"Playing today ({matched_game['status_display']})"
+            else:
+                mkt_sub = "Not scheduled today"
+            render_card("ESPN Current Spread", mkt_html, mkt_sub)
+        with m3:
             render_card(
                 f"{h_row['team_name']} Win Prob",
                 f"{home_prob:.1%}",
                 f"Fair ML {prob_to_american_odds(home_prob)}",
             )
-        with m3:
+        with m4:
             render_card(
                 f"{a_row['team_name']} Win Prob",
                 f"{away_prob:.1%}",
                 f"Fair ML {prob_to_american_odds(away_prob)}",
             )
-        with m4:
+        with m5:
             render_card("Venue", venue_html)
 
         st.write(f"**Win Probability Split ({h_row['team_name']} vs. {a_row['team_name']})**")
