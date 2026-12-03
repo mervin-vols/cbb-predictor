@@ -20,7 +20,21 @@ from cbb_pipeline import (
 )
 
 st.set_page_config(page_title="NCAA D1 CBB Predictor", layout="wide")
-
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetricValue"] {
+        font-size: 1.6rem;
+        white-space: normal;
+        overflow-wrap: break-word;
+    }
+    [data-testid="stMetricDelta"] > div {
+        white-space: normal;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 # ---------------------------------------------------------------------------
 # Cached Data & Model Loaders (avoids rerunning on every widget click)
