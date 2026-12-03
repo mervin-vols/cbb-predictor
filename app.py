@@ -46,7 +46,6 @@ def get_raw_data(seasons: tuple[int, ...]) -> pd.DataFrame:
 
 @st.cache_resource(ttl=21600, show_spinner="Engineering features and training models...")
 def build_pipeline_artifacts(
-    st.caption(f"Data updated through: {latest_date.strftime('%B %d, %Y')}")
     seasons: tuple[int, ...],
     test_season: int,
     ewm_span: int,
