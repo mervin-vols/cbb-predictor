@@ -1,5 +1,8 @@
 import html
-from datetime import datetime
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -25,6 +28,114 @@ from cbb_pipeline import (
 )
 
 st.set_page_config(page_title="NCAA D1 CBB Predictor", layout="wide")
+
+SCOREBOARD_URL = (
+    "https://site.api.espn.com/apis/site/v2/sports/basketball/"
+    "mens-college-basketball/scoreboard"
+)
+CORE_ODDS_URL = (
+    "https://sports.core.api.espn.com/v2/sports/basketball/leagues/"
+    "mens-college-basketball/events/{event_id}/competitions/{comp_id}/odds"
+)
+ODDS_CACHE_PATH = Path("espn_odds_snapshot.json")
+
+
+# ---------------------------------------------------------------------------
+# ESPN Odds Persistence & Parsing Helpers
+# ---------------------------------------------------------------------------
+def _load_odds_snapshot() -> dict[str, dict]:
+    """Load saved pre-game ESPN spreads from session state and local JSON cache."""
+    if "espn_odds_snapshot" not in st.session_state:
+        disk_data: dict[str, dict] = {}
+        if ODDS_CACHE_PATH.exists():
+            try:
+                disk_data = json.loads(ODDS_CACHE_PATH.read_text())
+            except Exception:
+                disk_data = {}
+        st.session_state["espn_odds_snapshot"] = disk_data
+    return st.session_state["espn_odds_snapshot"]
+
+
+def _save_odds_snapshot(cache: dict[str, dict]) -> None:
+    st.session_state["espn_odds_snapshot"] = cache
+    try:
+        ODDS_CACHE_PATH.write_text(json.dumps(cache, indent=2))
+    except Exception:
+        pass
+
+
+def _parse_espn_home_spread(odds_obj: dict, home_abbr: str, away_abbr: str) -> float | None:
+    """
+    Extract spread from the HOME team's perspective
+    (negative = Home favored, positive = Away favored).
+    """
+    if not odds_obj:
+        return None
+
+    # 1. Explicit homeTeamOdds spread if present
+    home_spread = odds_obj.get("homeTeamOdds", {}).get("spread")
+    if home_spread is not None:
+        try:
+            return float(home_spread)
+        except (TypeError, ValueError):
+            pass
+
+    # 2. Cross-check 'details' string (e.g., "TENN -6.5" or "UK -3.5")
+    raw_spread = odds_obj.get("spread")
+    details = str(odds_obj.get("details") or "").strip().upper()
+
+    if details and details != "EVEN":
+        parts = details.split()
+        if len(parts) >= 2:
+            fav_abbr = parts[0]
+            try:
+                line_val = float(parts[1])
+                if fav_abbr == home_abbr.upper():
+                    return -abs(line_val)
+                if fav_abbr == away_abbr.upper():
+                    return abs(line_val)
+            except ValueError:
+                pass
+
+    # 3. Fallback to raw spread + favorite flags
+    if raw_spread is not None:
+        try:
+            val = float(raw_spread)
+            if odds_obj.get("homeTeamOdds", {}).get("favorite", False):
+                return -abs(val)
+            if odds_obj.get("awayTeamOdds", {}).get("favorite", False):
+                return abs(val)
+            return val
+        except (TypeError, ValueError):
+            return None
+
+    return None
+
+
+def _fetch_core_event_spread(
+    event_id: str, comp_id: str, home_abbr: str, away_abbr: str
+) -> float | None:
+    """Backfill closing/pregame spread for completed games via ESPN's core odds API."""
+    try:
+        resp = requests.get(
+            CORE_ODDS_URL.format(event_id=event_id, comp_id=comp_id),
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            return None
+        items = resp.json().get("items", [])
+        if not items:
+            return None
+
+        chosen = items[0]
+        for item in items:
+            provider = item.get("provider", {}).get("name", "").lower()
+            if "espn" in provider or "draftkings" in provider:
+                chosen = item
+                break
+        return _parse_espn_home_spread(chosen, home_abbr, away_abbr)
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -65,51 +176,36 @@ def load_sdv_schedule(season: int) -> pd.DataFrame:
     return sched
 
 
-def _parse_espn_home_spread(odds_obj: dict, home_abbr: str, away_abbr: str) -> float | None:
-    """Extract home-team spread from ESPN odds (negative = home team favored)."""
-    raw_spread = odds_obj.get("spread")
-    if raw_spread is None:
-        return None
-    try:
-        spread_val = float(raw_spread)
-    except (TypeError, ValueError):
-        return None
-
-    details = str(odds_obj.get("details") or "").strip().upper()
-    if details and details != "EVEN" and spread_val != 0:
-        parts = details.split()
-        if len(parts) >= 2:
-            fav_abbr = parts[0]
-            if fav_abbr == away_abbr.upper() and spread_val < 0:
-                spread_val = abs(spread_val)
-            elif fav_abbr == home_abbr.upper() and spread_val > 0:
-                spread_val = -abs(spread_val)
-
-    return spread_val
-
-
-@st.cache_data(ttl=900, show_spinner="Fetching live ESPN scoreboard & spreads...")
-def fetch_espn_scoreboard(slate_date) -> tuple[list[dict], str | None]:
-    """
-    Pull all D1 games, live/final scores, and pre-game spreads for a given date
-    directly from ESPN's public scoreboard JSON endpoint (cached 15 min).
-    """
-    date_str = slate_date.strftime("%Y%m%d")
-    url = (
-        "https://site.api.espn.com/apis/site/v2/sports/basketball/"
-        "mens-college-basketball/scoreboard"
-    )
+@st.cache_data(ttl=900, show_spinner=False)
+def _fetch_espn_scoreboard_raw(date_str: str) -> tuple[list[dict], str | None]:
+    """Raw ESPN scoreboard query cached for 15 minutes."""
     params = {"dates": date_str, "groups": "50", "limit": "500"}
-
     try:
-        resp = requests.get(url, params=params, timeout=15)
+        resp = requests.get(SCOREBOARD_URL, params=params, timeout=15)
         resp.raise_for_status()
-        payload = resp.json()
+        return resp.json().get("events", []), None
     except requests.RequestException as exc:
         return [], f"ESPN scoreboard unavailable: {exc}"
 
+
+def fetch_espn_scoreboard(
+    slate_date: date, backfill_completed_odds: bool = False
+) -> tuple[list[dict], str | None]:
+    """
+    Pull all D1 games, live/final scores, and pre-game/closing spreads for `slate_date`.
+    Snapshots live spreads locally and optionally backfills completed-game lines via Core API.
+    """
+    date_str = slate_date.strftime("%Y%m%d")
+    events, err = _fetch_espn_scoreboard_raw(date_str)
+    if err and not events:
+        return [], err
+
+    snapshot = _load_odds_snapshot()
+    snapshot_dirty = False
     games_out: list[dict] = []
-    for ev in payload.get("events", []):
+    missing_odds_tasks: list[dict] = []
+
+    for ev in events:
         comp = (ev.get("competitions") or [{}])[0]
         competitors = comp.get("competitors", [])
         if len(competitors) < 2:
@@ -129,6 +225,8 @@ def fetch_espn_scoreboard(slate_date) -> tuple[list[dict], str | None]:
         except (KeyError, TypeError, ValueError):
             continue
 
+        event_id = str(ev.get("id", ""))
+        comp_id = str(comp.get("id", event_id))
         home_abbr = home_team.get("abbreviation", "")
         away_abbr = away_team.get("abbreviation", "")
         neutral_site = bool(comp.get("neutralSite", False))
@@ -137,13 +235,21 @@ def fetch_espn_scoreboard(slate_date) -> tuple[list[dict], str | None]:
         tipoff_et = raw_dt.tz_convert("America/New_York") if pd.notna(raw_dt) else pd.NaT
 
         status_type = comp.get("status", {}).get("type", {})
-        state = status_type.get("state", "pre")
+        state = status_type.get("state", "pre")  # "pre", "in", or "post"
         short_detail = status_type.get("shortDetail", "")
 
+        home_score = None
+        away_score = None
         if state in ("in", "post"):
-            away_score = away_c.get("score", "")
-            home_score = home_c.get("score", "")
-            status_display = f"{away_score}-{home_score} ({short_detail})"
+            away_score_raw = away_c.get("score", "")
+            home_score_raw = home_c.get("score", "")
+            status_display = f"{away_score_raw}-{home_score_raw} ({short_detail})"
+            if state == "post":
+                try:
+                    home_score = int(home_score_raw)
+                    away_score = int(away_score_raw)
+                except (TypeError, ValueError):
+                    pass
         else:
             status_display = (
                 tipoff_et.strftime("%I:%M %p ET").lstrip("0")
@@ -167,24 +273,62 @@ def fetch_espn_scoreboard(slate_date) -> tuple[list[dict], str | None]:
                     over_under = None
             provider = first_odds.get("provider", {}).get("name", "ESPN")
 
-        games_out.append(
-            {
-                "game_id": ev.get("id"),
-                "home_id": home_id,
-                "away_id": away_id,
-                "home_abbr": home_abbr,
-                "away_abbr": away_abbr,
-                "neutral_site": neutral_site,
-                "tipoff_et": tipoff_et,
-                "state": state,
-                "status_display": status_display,
-                "home_point": home_point,
-                "over_under": over_under,
-                "provider": provider,
-            }
-        )
+        if home_point is not None and event_id:
+            snapshot[event_id] = {"home_point": home_point, "provider": provider}
+            snapshot_dirty = True
+        elif event_id in snapshot:
+            home_point = snapshot[event_id].get("home_point")
+            provider = snapshot[event_id].get("provider", "ESPN")
 
-    return games_out, None
+        game_dict = {
+            "game_id": event_id,
+            "comp_id": comp_id,
+            "date": slate_date.isoformat(),
+            "home_id": home_id,
+            "away_id": away_id,
+            "home_name_espn": home_team.get("shortDisplayName") or home_team.get("displayName", ""),
+            "away_name_espn": away_team.get("shortDisplayName") or away_team.get("displayName", ""),
+            "home_abbr": home_abbr,
+            "away_abbr": away_abbr,
+            "neutral_site": neutral_site,
+            "tipoff_et": tipoff_et,
+            "state": state,
+            "status_display": status_display,
+            "home_score": home_score,
+            "away_score": away_score,
+            "home_point": home_point,
+            "over_under": over_under,
+            "provider": provider,
+        }
+        games_out.append(game_dict)
+
+        if backfill_completed_odds and home_point is None and state == "post" and event_id:
+            missing_odds_tasks.append(game_dict)
+
+    if missing_odds_tasks:
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            futures = {
+                executor.submit(
+                    _fetch_core_event_spread,
+                    g["game_id"],
+                    g["comp_id"],
+                    g["home_abbr"],
+                    g["away_abbr"],
+                ): g
+                for g in missing_odds_tasks
+            }
+            for fut, g in futures.items():
+                spread_val = fut.result()
+                if spread_val is not None:
+                    g["home_point"] = spread_val
+                    g["provider"] = "ESPN"
+                    snapshot[g["game_id"]] = {"home_point": spread_val, "provider": "ESPN"}
+                    snapshot_dirty = True
+
+    if snapshot_dirty:
+        _save_odds_snapshot(snapshot)
+
+    return games_out, err
 
 
 @st.cache_resource(ttl=21600, show_spinner="Engineering features and training models...")
@@ -234,83 +378,53 @@ def build_pipeline_artifacts(
     return games, latest_stats, current_elos, margin_model, win_model, metrics, latest_date
 
 
-@st.cache_data(ttl=21600, show_spinner="Computing day-over-day accuracy...")
-def compute_daily_accuracy(
+@st.cache_resource(ttl=21600, show_spinner=False)
+def build_out_of_sample_lookup(
     _games: pd.DataFrame,
-    _latest_stats: pd.DataFrame,
     track_season: int,
-    min_games: int,
     ewm_span: int,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+    min_games: int,
+) -> tuple[dict[str, dict], Pipeline, Pipeline]:
     """
-    Evaluate strictly out-of-sample predictions day by day for `track_season`
-    using a model trained exclusively on seasons prior to `track_season`.
+    Train strictly on seasons < `track_season` and pre-compute leak-free
+    pre-game predictions keyed by ESPN `game_id` for completed games.
     """
-    clean = _games[
-        (_games["games_played_home"] >= min_games)
-        & (_games["games_played_away"] >= min_games)
-    ].dropna(subset=FEATURES + ["point_margin", "home_win"]).copy()
+    clean = _games.dropna(subset=FEATURES + ["point_margin", "home_win"]).copy()
+    train = clean[
+        (clean["season"] < track_season)
+        & (clean["games_played_home"] >= min_games)
+        & (clean["games_played_away"] >= min_games)
+    ]
 
-    train = clean[clean["season"] < track_season]
-    eval_df = clean[clean["season"] == track_season].copy()
-
-    if train.empty or eval_df.empty:
-        return pd.DataFrame(), pd.DataFrame()
-
-    eval_margin_model = Pipeline([("scaler", StandardScaler()), ("ridge", Ridge(alpha=50.0))])
-    eval_win_model = Pipeline(
+    oos_margin = Pipeline([("scaler", StandardScaler()), ("ridge", Ridge(alpha=50.0))])
+    oos_win = Pipeline(
         [("scaler", StandardScaler()), ("logreg", LogisticRegression(C=0.5, max_iter=1000))]
     )
-    eval_margin_model.fit(train[FEATURES], train["point_margin"])
-    eval_win_model.fit(train[FEATURES], train["home_win"])
 
-    eval_df["pred_margin"] = eval_margin_model.predict(eval_df[FEATURES])
-    eval_df["pred_home_prob"] = eval_win_model.predict_proba(eval_df[FEATURES])[:, 1]
-    eval_df["pred_home_win"] = (eval_df["pred_home_prob"] >= 0.5).astype(int)
-    eval_df["correct"] = (eval_df["pred_home_win"] == eval_df["home_win"]).astype(int)
-    eval_df["abs_error"] = (eval_df["point_margin"] - eval_df["pred_margin"]).abs()
-    eval_df["brier"] = (eval_df["pred_home_prob"] - eval_df["home_win"]) ** 2
-    eval_df["slate_date"] = pd.to_datetime(eval_df["game_date"]).dt.date
+    if train.empty:
+        return {}, oos_margin, oos_win
 
-    # Map team IDs to team names
-    season_names = _latest_stats[_latest_stats["season"] == track_season][
-        ["team_id", "team_name"]
-    ].drop_duplicates("team_id")
-    id_to_name = dict(zip(season_names["team_id"], season_names["team_name"]))
+    oos_margin.fit(train[FEATURES], train["point_margin"])
+    oos_win.fit(train[FEATURES], train["home_win"])
 
-    eval_df["home_name"] = eval_df["team_id_home"].map(
-        lambda x: id_to_name.get(x, str(x))
-    )
-    eval_df["away_name"] = eval_df["team_id_away"].map(
-        lambda x: id_to_name.get(x, str(x))
-    )
+    season_games = clean[clean["season"] == track_season].copy()
+    if season_games.empty:
+        return {}, oos_margin, oos_win
 
-    # Aggregate day by day
-    daily = (
-        eval_df.groupby("slate_date", as_index=False)
-        .agg(
-            games=("game_id", "count"),
-            correct=("correct", "sum"),
-            daily_mae=("abs_error", "mean"),
-            daily_brier=("brier", "mean"),
-            sum_abs_err=("abs_error", "sum"),
-        )
-        .sort_values("slate_date", ascending=True)
-        .reset_index(drop=True)
-    )
+    season_games["pred_margin"] = oos_margin.predict(season_games[FEATURES])
+    season_games["pred_home_prob"] = oos_win.predict_proba(season_games[FEATURES])[:, 1]
 
-    daily["daily_win_pct"] = daily["correct"] / daily["games"]
-    daily["cum_games"] = daily["games"].cumsum()
-    daily["cum_correct"] = daily["correct"].cumsum()
-    daily["cum_win_pct"] = daily["cum_correct"] / daily["cum_games"]
-    daily["cum_mae"] = daily["sum_abs_err"].cumsum() / daily["cum_games"]
-    daily["record"] = (
-        daily["correct"].astype(int).astype(str)
-        + "-"
-        + (daily["games"] - daily["correct"]).astype(int).astype(str)
-    )
+    lookup: dict[str, dict] = {}
+    for _, row in season_games.iterrows():
+        gid = str(row["game_id"])
+        lookup[gid] = {
+            "pred_margin": float(row["pred_margin"]),
+            "pred_home_prob": float(row["pred_home_prob"]),
+            "games_played_home": int(row["games_played_home"]),
+            "games_played_away": int(row["games_played_away"]),
+        }
 
-    return daily, eval_df
+    return lookup, oos_margin, oos_win
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +655,7 @@ with tab_today:
             ["Tip-Off / Status", "Biggest Model Edge", "Closest Spread", "Biggest Spread", "Highest Home Win %"],
         )
 
-    espn_games, espn_err = fetch_espn_scoreboard(selected_date)
+    espn_games, espn_err = fetch_espn_scoreboard(selected_date, backfill_completed_odds=False)
     if espn_err:
         st.warning(espn_err)
 
@@ -555,9 +669,13 @@ with tab_today:
                 tip_dt = g["tipoff_et"]
                 espn_games.append(
                     {
-                        "game_id": g.get("game_id"),
+                        "game_id": str(g.get("game_id", "")),
+                        "comp_id": str(g.get("game_id", "")),
+                        "date": selected_date.isoformat(),
                         "home_id": int(g["home_id_int"]),
                         "away_id": int(g["away_id_int"]),
+                        "home_name_espn": "",
+                        "away_name_espn": "",
                         "home_abbr": "",
                         "away_abbr": "",
                         "neutral_site": bool(g["is_neutral"]),
@@ -566,6 +684,8 @@ with tab_today:
                         "status_display": tip_dt.strftime("%I:%M %p ET").lstrip("0")
                         if pd.notna(tip_dt)
                         else "Scheduled",
+                        "home_score": None,
+                        "away_score": None,
                         "home_point": None,
                         "over_under": None,
                         "provider": "",
@@ -742,7 +862,10 @@ with tab_matchup:
         away_prob = 1.0 - home_prob
         comp_df = build_comparison_table(h_row, a_row)
 
-        today_games, _ = fetch_espn_scoreboard(datetime.now(ZoneInfo("America/New_York")).date())
+        today_games, _ = fetch_espn_scoreboard(
+            datetime.now(ZoneInfo("America/New_York")).date(),
+            backfill_completed_odds=False,
+        )
         hid_sel = int(h_row["team_id_int"])
         aid_sel = int(a_row["team_id_int"])
 
@@ -816,188 +939,343 @@ with tab_matchup:
         st.subheader("Pre-Game Stat Comparison")
         st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
-# === TAB 3: DAY-OVER-DAY ACCURACY TRACKER ===
+# === TAB 3: DAY-TO-DAY MODEL VS. ESPN SPREAD & OUTCOME TRACKER ===
 with tab_daily:
-    st.subheader("Day-over-Day Prediction Accuracy")
+    st.subheader("Day-to-Day Model vs. ESPN Spread & Outcome Tracker")
     st.caption(
-        "Strictly out-of-sample evaluation: models are trained only on seasons prior to the "
-        "selected tracking season and scored using pre-game rolling stats."
+        "Evaluates completed games on both Straight-Up (SU) winner accuracy and "
+        "Against-The-Spread (ATS) performance against ESPN closing/pregame spreads."
     )
 
-    d_col1, d_col2 = st.columns([1.2, 1.5])
-    with d_col1:
-        track_season = st.selectbox(
-            "Season to Track",
-            options=[2027, 2026, 2025],
-            index=0 if current_season == 2027 else 1,
+    et_today = datetime.now(ZoneInfo("America/New_York")).date()
+    t_col1, t_col2, t_col3 = st.columns([1, 1, 1.2])
+    with t_col1:
+        start_date = st.date_input(
+            "Start Date (ET)",
+            value=et_today - timedelta(days=7),
+            key="tracker_start_date",
         )
-    with d_col2:
-        include_early = st.checkbox(
-            f"Include early-season games (< {min_games} games played)",
-            value=False,
-            help="Unchecked uses the sidebar's Min Games Filter so early-November small-sample games are excluded.",
+    with t_col2:
+        end_date = st.date_input(
+            "End Date (ET)",
+            value=et_today - timedelta(days=1),
+            key="tracker_end_date",
+        )
+    with t_col3:
+        min_edge = st.slider(
+            "Min Spread Edge vs. ESPN (pts)",
+            min_value=0.0,
+            max_value=10.0,
+            value=0.0,
+            step=0.5,
+            help="Filter ATS plays to games where the model disagrees with ESPN by at least X points.",
         )
 
-    eff_min_games = 1 if include_early else min_games
-    daily_df, game_eval_df = compute_daily_accuracy(
-        games_df, latest_stats, track_season, eff_min_games, ewm_span
-    )
-
-    if daily_df.empty:
-        st.info(
-            f"No completed games meeting the {eff_min_games}-game threshold are available yet for the {track_season} season."
-        )
+    if start_date > end_date:
+        st.error("Start Date must be on or before End Date.")
+    elif (end_date - start_date).days > 45:
+        st.warning("Please select a range of 45 days or fewer so ESPN historical odds load quickly.")
     else:
-        total_games = int(daily_df["games"].sum())
-        total_correct = int(daily_df["correct"].sum())
-        season_acc = total_correct / total_games
-        season_mae = float(game_eval_df["abs_error"].mean())
-        season_brier = float(game_eval_df["brier"].mean())
-
-        latest_day = daily_df.iloc[-1]
-        latest_day_str = latest_day["slate_date"].strftime("%b %d")
-        latest_day_acc = float(latest_day["daily_win_pct"])
-        acc_delta = latest_day_acc - season_acc
-
-        s1, s2, s3, s4 = st.columns(4)
-        s1.metric(
-            f"{track_season} Season Win %",
-            f"{season_acc:.1%}",
-            delta=f"{total_correct}-{total_games - total_correct} ({total_games:,} games)",
-            delta_color="off",
-        )
-        s2.metric(
-            f"Latest Day ({latest_day_str})",
-            f"{latest_day_acc:.1%} ({latest_day['record']})",
-            delta=f"{acc_delta:+.1%} vs. season avg",
-        )
-        s3.metric(
-            "Season Margin MAE",
-            f"{season_mae:.2f} pts",
-            delta=f"Latest day: {latest_day['daily_mae']:.2f} pts",
-            delta_color="off",
-        )
-        s4.metric(
-            "Season Brier Score",
-            f"{season_brier:.4f}",
-            delta=f"{len(daily_df)} game days tracked",
-            delta_color="off",
+        oos_lookup, oos_margin_model, oos_win_model = build_out_of_sample_lookup(
+            games_df, current_season, ewm_span, min_games
         )
 
-        st.divider()
+        completed_games: list[dict] = []
+        cur = start_date
+        with st.spinner("Loading completed games and ESPN closing/pregame spreads..."):
+            while cur <= end_date:
+                day_events, _ = fetch_espn_scoreboard(cur, backfill_completed_odds=True)
+                completed_games.extend(day_events)
+                cur += timedelta(days=1)
 
-        chart_c1, chart_c2 = st.columns(2)
-        chart_source = daily_df.copy()
-        chart_source["Date"] = pd.to_datetime(chart_source["slate_date"])
-        chart_source["Daily Win %"] = (chart_source["daily_win_pct"] * 100.0).round(1)
-        chart_source["Cumulative Win %"] = (chart_source["cum_win_pct"] * 100.0).round(1)
-        chart_source["Daily MAE (pts)"] = chart_source["daily_mae"].round(2)
-        chart_source["Cumulative MAE (pts)"] = chart_source["cum_mae"].round(2)
+        eval_records = []
+        for g in completed_games:
+            if g["state"] != "post" or g["home_score"] is None or g["away_score"] is None:
+                continue
 
-        with chart_c1:
-            st.markdown("**Win Rate Trend (%) — Daily vs. Cumulative**")
-            st.line_chart(
-                chart_source.set_index("Date")[["Daily Win %", "Cumulative Win %"]],
-                height=280,
+            hid = g["home_id"]
+            aid = g["away_id"]
+            if hid not in ratings_by_id.index or aid not in ratings_by_id.index:
+                continue
+
+            h_row = ratings_by_id.loc[hid]
+            a_row = ratings_by_id.loc[aid]
+            home_name = h_row["team_name"]
+            away_name = a_row["team_name"]
+            gid = g["game_id"]
+
+            # Use strictly out-of-sample pre-game features if available in SportsDataverse;
+            # otherwise fall back to current team ratings (for games completed earlier today)
+            if gid in oos_lookup:
+                model_home_margin = oos_lookup[gid]["pred_margin"]
+                model_home_prob = oos_lookup[gid]["pred_home_prob"]
+            else:
+                model_home_margin, model_home_prob = predict_matchup_rows(
+                    h_row, a_row, margin_model, win_model, g["neutral_site"]
+                )
+
+            actual_home_margin = g["home_score"] - g["away_score"]
+            if actual_home_margin == 0:
+                continue
+
+            espn_spread = g["home_point"]  # Negative = Home favored (e.g., -6.5)
+
+            # 1. Straight-Up (SU) Outcome Check
+            model_picked_home = model_home_margin > 0
+            actual_home_won = actual_home_margin > 0
+            model_su_correct = model_picked_home == actual_home_won
+
+            espn_su_correct = None
+            if espn_spread is not None and espn_spread != 0:
+                espn_picked_home = espn_spread < 0
+                espn_su_correct = espn_picked_home == actual_home_won
+
+            # 2. Against-The-Spread (ATS) Comparison vs. ESPN
+            model_edge = None
+            ats_pick = None
+            ats_result = None
+            model_ae = abs(model_home_margin - actual_home_margin)
+            espn_ae = None
+            espn_line_str = "—"
+
+            if espn_spread is not None:
+                if abs(espn_spread) < 0.05:
+                    espn_line_str = "PK"
+                elif espn_spread < 0:
+                    espn_line_str = f"{home_name} {espn_spread:.1f}"
+                else:
+                    espn_line_str = f"{away_name} -{espn_spread:.1f}"
+
+                espn_implied_margin = -espn_spread
+                espn_ae = abs(espn_implied_margin - actual_home_margin)
+
+                # Positive edge -> Model favors Home relative to ESPN line
+                # Negative edge -> Model favors Away relative to ESPN line
+                model_edge = model_home_margin - espn_implied_margin
+                cover_margin = actual_home_margin + espn_spread
+
+                if abs(model_edge) >= min_edge:
+                    if model_edge > 0:
+                        ats_pick = f"{home_name} ({espn_spread:+.1f})"
+                        ats_result = (
+                            "PUSH"
+                            if abs(cover_margin) < 1e-6
+                            else ("COVER" if cover_margin > 0 else "LOSS")
+                        )
+                    elif model_edge < 0:
+                        ats_pick = f"{away_name} ({-espn_spread:+.1f})"
+                        ats_result = (
+                            "PUSH"
+                            if abs(cover_margin) < 1e-6
+                            else ("COVER" if cover_margin < 0 else "LOSS")
+                        )
+
+            matchup_label = (
+                f"{away_name} vs. {home_name}"
+                if g["neutral_site"]
+                else f"{away_name} @ {home_name}"
             )
-        with chart_c2:
-            st.markdown("**Point Margin Error (MAE) — Daily vs. Cumulative**")
-            st.line_chart(
-                chart_source.set_index("Date")[["Daily MAE (pts)", "Cumulative MAE (pts)"]],
-                height=280,
-            )
+            pick_team = home_name if model_picked_home else away_name
+            pick_prob = model_home_prob if model_picked_home else (1.0 - model_home_prob)
 
-        st.subheader("Day-by-Day Performance Log")
-        log_display = daily_df.sort_values("slate_date", ascending=False)[
-            [
-                "slate_date",
-                "games",
-                "record",
-                "daily_win_pct",
-                "cum_win_pct",
-                "daily_mae",
-                "cum_mae",
-                "daily_brier",
-            ]
-        ].rename(
-            columns={
-                "slate_date": "Date",
-                "games": "Games",
-                "record": "Record (W-L)",
-                "daily_win_pct": "Daily Win %",
-                "cum_win_pct": "Cumulative Win %",
-                "daily_mae": "Daily MAE (pts)",
-                "cum_mae": "Cumulative MAE (pts)",
-                "daily_brier": "Daily Brier",
-            }
-        )
-
-        st.dataframe(
-            log_display,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Date": st.column_config.DateColumn(format="MMM DD, YYYY"),
-                "Games": st.column_config.NumberColumn(format="%d"),
-                "Daily Win %": st.column_config.NumberColumn(format="%.1%%"),
-                "Cumulative Win %": st.column_config.NumberColumn(format="%.1%%"),
-                "Daily MAE (pts)": st.column_config.NumberColumn(format="%.2f"),
-                "Cumulative MAE (pts)": st.column_config.NumberColumn(format="%.2f"),
-                "Daily Brier": st.column_config.NumberColumn(format="%.4f"),
-            },
-        )
-
-        csv_daily = log_display.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "Download Daily Accuracy Log (CSV)",
-            data=csv_daily,
-            file_name=f"cbb_daily_accuracy_{track_season}.csv",
-            mime="text/csv",
-        )
-
-        st.divider()
-        st.subheader("Inspect Completed Games by Date")
-        available_dates = sorted(daily_df["slate_date"].unique(), reverse=True)
-        inspect_date = st.selectbox(
-            "Select Completed Game Date",
-            options=available_dates,
-            format_func=lambda d: d.strftime("%B %d, %Y"),
-        )
-
-        day_games_eval = game_eval_df[game_eval_df["slate_date"] == inspect_date].copy()
-        game_rows = []
-        for _, r in day_games_eval.iterrows():
-            matchup = (
-                f"{r['away_name']} vs. {r['home_name']}"
-                if r["neutral_site"]
-                else f"{r['away_name']} @ {r['home_name']}"
-            )
-            final_score = f"{r['away_name']} {int(r['team_score_away'])} - {r['home_name']} {int(r['team_score_home'])}"
-            proj_spread_str = format_spread_text(r["home_name"], r["away_name"], r["pred_margin"])
-            actual_spread_str = format_spread_text(r["home_name"], r["away_name"], r["point_margin"])
-            pick_team = r["home_name"] if r["pred_home_prob"] >= 0.5 else r["away_name"]
-            pick_prob = r["pred_home_prob"] if r["pred_home_prob"] >= 0.5 else (1.0 - r["pred_home_prob"])
-
-            game_rows.append(
+            eval_records.append(
                 {
-                    "Matchup": matchup,
-                    "Final Score": final_score,
-                    "Projected Spread": proj_spread_str,
-                    "Actual Margin": actual_spread_str,
-                    "Spread Error": round(float(r["abs_error"]), 1),
-                    "Picked Winner": f"{pick_team} ({pick_prob:.0%})",
-                    "Result": "Hit" if r["correct"] == 1 else "Miss",
+                    "Date": g["date"],
+                    "Matchup": matchup_label,
+                    "Final": f"{away_name} {g['away_score']} - {home_name} {g['home_score']}",
+                    "Actual Margin": actual_home_margin,
+                    "Model Proj": format_spread_text(home_name, away_name, model_home_margin),
+                    "ESPN Line": espn_line_str,
+                    "Edge vs ESPN": round(model_edge, 1) if model_edge is not None else None,
+                    "SU Pick": f"{pick_team} ({pick_prob:.0%})",
+                    "SU Correct": model_su_correct,
+                    "ESPN Fav Won": espn_su_correct,
+                    "ATS Pick": ats_pick if ats_pick else "—",
+                    "ATS Result": ats_result,
+                    "Model Error": round(model_ae, 1),
+                    "ESPN Error": round(espn_ae, 1) if espn_ae is not None else None,
                 }
             )
 
-        st.dataframe(
-            pd.DataFrame(game_rows),
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Spread Error": st.column_config.NumberColumn(format="%.1f pts"),
-            },
-        )
+        if not eval_records:
+            st.info("No completed D1 games found in the selected date range.")
+        else:
+            eval_df = pd.DataFrame(eval_records)
+
+            # --- Top-Level KPI Metrics ---
+            total_games = len(eval_df)
+            su_wins = int(eval_df["SU Correct"].sum())
+            su_losses = total_games - su_wins
+            su_pct = (su_wins / total_games) * 100.0
+
+            espn_su_df = eval_df.dropna(subset=["ESPN Fav Won"])
+            espn_su_pct = (
+                float(espn_su_df["ESPN Fav Won"].mean() * 100.0) if not espn_su_df.empty else 0.0
+            )
+
+            ats_graded = eval_df[eval_df["ATS Result"].isin(["COVER", "LOSS"])]
+            ats_wins = int((ats_graded["ATS Result"] == "COVER").sum())
+            ats_losses = int((ats_graded["ATS Result"] == "LOSS").sum())
+            ats_pushes = int((eval_df["ATS Result"] == "PUSH").sum())
+            ats_decided = ats_wins + ats_losses
+            ats_pct = (ats_wins / ats_decided * 100.0) if ats_decided > 0 else 0.0
+            units_net = (ats_wins * (100.0 / 110.0)) - ats_losses
+
+            lined_df = eval_df.dropna(subset=["ESPN Error"])
+            model_mae = (
+                float(lined_df["Model Error"].mean())
+                if not lined_df.empty
+                else float(eval_df["Model Error"].mean())
+            )
+            espn_mae = float(lined_df["ESPN Error"].mean()) if not lined_df.empty else float("nan")
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(
+                "Straight-Up Accuracy",
+                f"{su_pct:.1f}% ({su_wins}-{su_losses})",
+                delta=f"{su_pct - espn_su_pct:+.1f}% vs ESPN Fav" if not espn_su_df.empty else None,
+            )
+            k2.metric(
+                "ATS Record vs. ESPN",
+                f"{ats_wins}-{ats_losses}-{ats_pushes}" if (ats_decided + ats_pushes) > 0 else "No Lined Games",
+                delta=f"{ats_pct:.1f}% Cover ({units_net:+.2f}u)" if ats_decided > 0 else None,
+            )
+            k3.metric(
+                "Model Margin MAE",
+                f"{model_mae:.2f} pts",
+                delta=f"{espn_mae - model_mae:+.2f} pts vs ESPN" if pd.notna(espn_mae) else None,
+                help="Positive delta means your model's margin error was lower (better) than ESPN's spread.",
+            )
+            k4.metric(
+                "ESPN Spread MAE",
+                f"{espn_mae:.2f} pts" if pd.notna(espn_mae) else "N/A",
+                delta=f"{len(lined_df)}/{total_games} games with lines",
+                delta_color="off",
+            )
+
+            # --- Day-by-Day Rollup Table & Trend Charts ---
+            daily_summary = (
+                eval_df.groupby("Date", as_index=False)
+                .agg(
+                    Games=("Matchup", "count"),
+                    SU_Wins=("SU Correct", "sum"),
+                    ATS_Covers=("ATS Result", lambda s: (s == "COVER").sum()),
+                    ATS_Losses=("ATS Result", lambda s: (s == "LOSS").sum()),
+                    ATS_Pushes=("ATS Result", lambda s: (s == "PUSH").sum()),
+                    Model_MAE=("Model Error", "mean"),
+                    ESPN_MAE=("ESPN Error", "mean"),
+                )
+                .sort_values("Date", ascending=True)
+                .reset_index(drop=True)
+            )
+
+            daily_summary["SU Record"] = (
+                daily_summary["SU_Wins"].astype(int).astype(str)
+                + "-"
+                + (daily_summary["Games"] - daily_summary["SU_Wins"]).astype(int).astype(str)
+            )
+            daily_summary["SU %"] = (daily_summary["SU_Wins"] / daily_summary["Games"] * 100.0).round(1)
+            daily_summary["ATS Record"] = (
+                daily_summary["ATS_Covers"].astype(int).astype(str)
+                + "-"
+                + daily_summary["ATS_Losses"].astype(int).astype(str)
+                + "-"
+                + daily_summary["ATS_Pushes"].astype(int).astype(str)
+            )
+            ats_denom = (daily_summary["ATS_Covers"] + daily_summary["ATS_Losses"]).replace(0, np.nan)
+            daily_summary["ATS %"] = (daily_summary["ATS_Covers"] / ats_denom * 100.0).round(1)
+            daily_summary["Daily Net Units"] = (
+                (daily_summary["ATS_Covers"] * (100.0 / 110.0)) - daily_summary["ATS_Losses"]
+            ).round(2)
+            daily_summary["Cumulative Net Units"] = daily_summary["Daily Net Units"].cumsum().round(2)
+            daily_summary["Model_MAE"] = daily_summary["Model_MAE"].round(2)
+            daily_summary["ESPN_MAE"] = daily_summary["ESPN_MAE"].round(2)
+
+            if len(daily_summary) > 1:
+                st.divider()
+                ch1, ch2 = st.columns(2)
+                chart_df = daily_summary.set_index("Date")
+                with ch1:
+                    st.markdown("**Cumulative ATS Units vs. ESPN (-110)**")
+                    st.line_chart(chart_df[["Cumulative Net Units"]], height=260)
+                with ch2:
+                    st.markdown("**Daily Margin Error (MAE) — Model vs. ESPN**")
+                    st.line_chart(
+                        chart_df[["Model_MAE", "ESPN_MAE"]].rename(
+                            columns={"Model_MAE": "Model MAE", "ESPN_MAE": "ESPN MAE"}
+                        ),
+                        height=260,
+                    )
+
+            st.subheader("Daily Performance Breakdown")
+            summary_cols = [
+                "Date",
+                "Games",
+                "SU Record",
+                "SU %",
+                "ATS Record",
+                "ATS %",
+                "Daily Net Units",
+                "Cumulative Net Units",
+                "Model_MAE",
+                "ESPN_MAE",
+            ]
+            st.dataframe(
+                daily_summary.sort_values("Date", ascending=False)[summary_cols].rename(
+                    columns={"Model_MAE": "Model MAE", "ESPN_MAE": "ESPN MAE"}
+                ),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "SU %": st.column_config.NumberColumn(format="%.1f%%"),
+                    "ATS %": st.column_config.NumberColumn(format="%.1f%%"),
+                    "Daily Net Units": st.column_config.NumberColumn(format="%+.2fu"),
+                    "Cumulative Net Units": st.column_config.NumberColumn(format="%+.2fu"),
+                    "Model MAE": st.column_config.NumberColumn(format="%.2f"),
+                    "ESPN MAE": st.column_config.NumberColumn(format="%.2f"),
+                },
+            )
+
+            # --- Game-by-Game Audit Log ---
+            st.subheader("Game-by-Game Predictions vs. ESPN & Actuals")
+            audit_df = eval_df.sort_values(["Date", "Matchup"], ascending=[False, True]).copy()
+            audit_df["SU Outcome"] = audit_df["SU Correct"].map({True: "Hit", False: "Miss"})
+            audit_df["ATS Outcome"] = audit_df["ATS Result"].map(
+                {"COVER": "Cover", "LOSS": "Loss", "PUSH": "Push"}
+            ).fillna("—")
+
+            audit_cols = [
+                "Date",
+                "Matchup",
+                "Final",
+                "Model Proj",
+                "ESPN Line",
+                "Edge vs ESPN",
+                "SU Pick",
+                "SU Outcome",
+                "ATS Pick",
+                "ATS Outcome",
+                "Model Error",
+                "ESPN Error",
+            ]
+            st.dataframe(
+                audit_df[audit_cols],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Edge vs ESPN": st.column_config.NumberColumn(format="%+.1f pts"),
+                    "Model Error": st.column_config.NumberColumn(format="%.1f pts"),
+                    "ESPN Error": st.column_config.NumberColumn(format="%.1f pts"),
+                },
+            )
+
+            csv_audit = audit_df[audit_cols].to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "Download Daily Tracker Audit Log (CSV)",
+                data=csv_audit,
+                file_name=f"cbb_vs_espn_tracker_{start_date}_to_{end_date}.csv",
+                mime="text/csv",
+            )
 
 # === TAB 4: POWER RANKINGS ===
 with tab_rankings:
