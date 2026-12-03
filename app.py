@@ -90,6 +90,28 @@ def build_pipeline_artifacts(
 
 
 def prob_to_american_odds(prob: float) -> str:
+    def render_card(title: str, value_html: str, subtext: str = ""):
+    st.markdown(
+        f"""
+        <div style="
+            border: 1px solid rgba(128, 128, 128, 0.25);
+            border-radius: 10px;
+            padding: 12px 14px;
+            min-height: 115px;
+        ">
+            <div style="font-size: 0.85rem; opacity: 0.75; margin-bottom: 6px; line-height: 1.2;">
+                {html.escape(title)}
+            </div>
+            <div style="font-size: 1.5rem; font-weight: 700; line-height: 1.25; white-space: normal; word-break: break-word;">
+                {value_html}
+            </div>
+            <div style="font-size: 0.85rem; opacity: 0.8; margin-top: 6px; line-height: 1.25; white-space: normal;">
+                {html.escape(subtext)}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     """Convert win probability into fair American moneyline odds."""
     p = min(max(prob, 0.001), 0.999)
     if p >= 0.5:
@@ -240,8 +262,36 @@ with tab_matchup:
         fav_team = h_row["team_name"] if pred_spread >= 0 else a_row["team_name"]
         fair_line = f"{fav_team} -{abs(pred_spread):.1f}"
 
+        fav_team = h_row["team_name"] if pred_spread >= 0 else a_row["team_name"]
+        spread_num = "PK" if abs(pred_spread) < 0.05 else f"-{abs(pred_spread):.1f}"
+        spread_html = (
+            f'<span style="font-size: 1.0rem; font-weight: 600;">{html.escape(fav_team)}</span> '
+            f'<span style="font-size: 1.55rem; font-weight: 700;">{spread_num}</span>'
+        )
+        venue_html = (
+            '<span style="font-size: 1.1rem; font-weight: 600;">Neutral Site</span>'
+            if neutral_site
+            else f'<span style="font-size: 1.1rem; font-weight: 600;">At {html.escape(h_row["team_name"])}</span>'
+        )
+
         st.divider()
         m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            render_card("Projected Fair Spread", spread_html, "Point margin projection")
+        with m2:
+            render_card(
+                f"{h_row['team_name']} Win Prob",
+                f"{home_prob:.1%}",
+                f"Fair ML {prob_to_american_odds(home_prob)}",
+            )
+        with m3:
+            render_card(
+                f"{a_row['team_name']} Win Prob",
+                f"{away_prob:.1%}",
+                f"Fair ML {prob_to_american_odds(away_prob)}",
+            )
+        with m4:
+            render_card("Venue", venue_html)
         m1.metric("Projected Fair Spread", fair_line)
         m2.metric(
             f"{h_row['team_name']} Win Prob",
