@@ -90,28 +90,6 @@ def build_pipeline_artifacts(
 
 
 def prob_to_american_odds(prob: float) -> str:
-    def render_card(title: str, value_html: str, subtext: str = ""):
-    st.markdown(
-        f"""
-        <div style="
-            border: 1px solid rgba(128, 128, 128, 0.25);
-            border-radius: 10px;
-            padding: 12px 14px;
-            min-height: 115px;
-        ">
-            <div style="font-size: 0.85rem; opacity: 0.75; margin-bottom: 6px; line-height: 1.2;">
-                {html.escape(title)}
-            </div>
-            <div style="font-size: 1.5rem; font-weight: 700; line-height: 1.25; white-space: normal; word-break: break-word;">
-                {value_html}
-            </div>
-            <div style="font-size: 0.85rem; opacity: 0.8; margin-top: 6px; line-height: 1.25; white-space: normal;">
-                {html.escape(subtext)}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
     """Convert win probability into fair American moneyline odds."""
     p = min(max(prob, 0.001), 0.999)
     if p >= 0.5:
