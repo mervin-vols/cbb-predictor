@@ -69,20 +69,39 @@ def _build_http_session() -> requests.Session:
 
 
 def _fetch_release_asset_map(session: requests.Session, repo: str, tag: str) -> dict[str, str]:
-    """Query GitHub's public Releases API for exact asset download URLs under `repo`/`tag`."""
+    """Query GitHub's public Releases API for exact asset download URLs under `repo`."""
     api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
     try:
         resp = session.get(api_url, timeout=8)
-        if resp.status_code != 200:
-            return {}
-        assets = resp.json().get("assets", [])
-        return {
-            str(a["name"]): str(a["browser_download_url"])
-            for a in assets
-            if a.get("name") and a.get("browser_download_url")
-        }
+        if resp.status_code == 200:
+            assets = resp.json().get("assets", [])
+            if assets:
+                return {
+                    str(a["name"]): str(a["browser_download_url"])
+                    for a in assets
+                    if a.get("name") and a.get("browser_download_url")
+                }
     except Exception:
-        return {}
+        pass
+
+    # Fallback: scan repository releases if the tag name changed
+    try:
+        resp = session.get(f"https://api.github.com/repos/{repo}/releases?per_page=30", timeout=8)
+        if resp.status_code == 200:
+            for rel in resp.json():
+                tname = str(rel.get("tag_name", "")).lower()
+                if "team_box" in tname and ("mens_college_basketball" in tname or "mbb" in tname):
+                    assets = rel.get("assets", [])
+                    if assets:
+                        return {
+                            str(a["name"]): str(a["browser_download_url"])
+                            for a in assets
+                            if a.get("name") and a.get("browser_download_url")
+                        }
+    except Exception:
+        pass
+
+    return {}
 
 
 def _to_bool_series(s: pd.Series) -> pd.Series:
@@ -138,22 +157,25 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
         df = None
         last_err = ""
         extensions = [".parquet", ".csv.gz"] if use_parquet else [".csv.gz"]
+        prefixes = ["team_box", "mbb_team_box"]
 
         candidate_urls: list[tuple[str, str]] = []
         for repo, amap in asset_maps.items():
             for ext in extensions:
-                fname = f"team_box_{season}{ext}"
-                if fname in amap:
-                    candidate_urls.append((ext, amap[fname]))
+                for prefix in prefixes:
+                    fname = f"{prefix}_{season}{ext}"
+                    if fname in amap:
+                        candidate_urls.append((ext, amap[fname]))
 
         for repo in SDV_MBB_REPOS:
             for ext in extensions:
-                url = (
-                    f"https://github.com/{repo}/releases/download/"
-                    f"{TEAM_BOX_TAG}/team_box_{season}{ext}"
-                )
-                if not any(u == url for _, u in candidate_urls):
-                    candidate_urls.append((ext, url))
+                for prefix in prefixes:
+                    url = (
+                        f"https://github.com/{repo}/releases/download/"
+                        f"{TEAM_BOX_TAG}/{prefix}_{season}{ext}"
+                    )
+                    if not any(u == url for _, u in candidate_urls):
+                        candidate_urls.append((ext, url))
 
         for ext, url in candidate_urls:
             try:
