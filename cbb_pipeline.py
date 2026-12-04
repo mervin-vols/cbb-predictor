@@ -29,6 +29,12 @@ FEATURES = [
     "b2b_diff",
 ]
 
+SDV_MBB_REPOS = [
+    "sportsdataverse/hoopR-data",
+    "sportsdataverse/sportsdataverse-data",
+]
+TEAM_BOX_TAG = "espn_mens_college_basketball_team_box"
+
 LEAGUE_AVG_EFF = 105.5
 LEAGUE_AVG_3PT = 0.340
 HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
@@ -60,6 +66,23 @@ def _build_http_session() -> requests.Session:
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+
+def _fetch_release_asset_map(session: requests.Session, repo: str, tag: str) -> dict[str, str]:
+    """Query GitHub's public Releases API for exact asset download URLs under `repo`/`tag`."""
+    api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    try:
+        resp = session.get(api_url, timeout=8)
+        if resp.status_code != 200:
+            return {}
+        assets = resp.json().get("assets", [])
+        return {
+            str(a["name"]): str(a["browser_download_url"])
+            for a in assets
+            if a.get("name") and a.get("browser_download_url")
+        }
+    except Exception:
+        return {}
 
 
 def _to_bool_series(s: pd.Series) -> pd.Series:
@@ -95,47 +118,62 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
 
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
     """
-    Download SportsDataverse men's college basketball team box scores for `seasons`.
-    Tries `.parquet` first when a Parquet engine is installed and automatically
-    falls back to `.csv.gz` if Parquet is unavailable.
+    Download SportsDataverse men's college basketball team box scores for `seasons`
+    from `sportsdataverse/hoopR-data` (trying `.parquet` first, then `.csv.gz`).
     """
     session = _build_http_session()
     use_parquet = _has_parquet_engine()
-    base_url = (
-        "https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
-        "espn_mens_college_basketball_team_box"
-    )
+
+    asset_maps: dict[str, dict[str, str]] = {}
+    for repo in SDV_MBB_REPOS:
+        amap = _fetch_release_asset_map(session, repo, TEAM_BOX_TAG)
+        if amap:
+            asset_maps[repo] = amap
+            break
 
     frames: list[pd.DataFrame] = []
     errors: list[str] = []
 
     for season in sorted(set(seasons)):
         df = None
-        season_errs: list[str] = []
+        last_err = ""
+        extensions = [".parquet", ".csv.gz"] if use_parquet else [".csv.gz"]
 
-        if use_parquet:
-            pq_url = f"{base_url}/team_box_{season}.parquet"
-            try:
-                resp = session.get(pq_url, timeout=30)
-                resp.raise_for_status()
-                df = pd.read_parquet(io.BytesIO(resp.content))
-            except Exception as exc:
-                season_errs.append(f"parquet: {type(exc).__name__} - {exc}")
+        candidate_urls: list[tuple[str, str]] = []
+        for repo, amap in asset_maps.items():
+            for ext in extensions:
+                fname = f"team_box_{season}{ext}"
+                if fname in amap:
+                    candidate_urls.append((ext, amap[fname]))
 
-        if df is None:
-            csv_url = f"{base_url}/team_box_{season}.csv.gz"
+        for repo in SDV_MBB_REPOS:
+            for ext in extensions:
+                url = (
+                    f"https://github.com/{repo}/releases/download/"
+                    f"{TEAM_BOX_TAG}/team_box_{season}{ext}"
+                )
+                if not any(u == url for _, u in candidate_urls):
+                    candidate_urls.append((ext, url))
+
+        for ext, url in candidate_urls:
             try:
-                resp = session.get(csv_url, timeout=45)
+                resp = session.get(url, timeout=40)
                 resp.raise_for_status()
-                df = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
+                if ext == ".parquet":
+                    df = pd.read_parquet(io.BytesIO(resp.content))
+                else:
+                    df = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
+                if df is not None and not df.empty:
+                    break
             except Exception as exc:
-                season_errs.append(f"csv.gz: {type(exc).__name__} - {exc}")
+                last_err = f"{url} -> {type(exc).__name__}: {exc}"
+                df = None
 
         if df is not None and not df.empty:
             df["season"] = int(season)
             frames.append(df)
         else:
-            errors.append(f"season {season} ({'; '.join(season_errs)})")
+            errors.append(f"season {season} ({last_err})")
 
     if not frames:
         detail = " | ".join(errors) if errors else "Unknown network error"
