@@ -30,8 +30,9 @@ FEATURES = [
 ]
 
 SDV_MBB_REPOS = [
-    "sportsdataverse/hoopR-data",
+    "sportsdataverse/hoopR-mbb-data",
     "sportsdataverse/sportsdataverse-data",
+    "sportsdataverse/hoopR-data",
 ]
 TEAM_BOX_TAG = "espn_mens_college_basketball_team_box"
 
@@ -138,7 +139,7 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
     """
     Download SportsDataverse men's college basketball team box scores for `seasons`
-    from `sportsdataverse/hoopR-data` (trying `.parquet` first, then `.csv.gz`).
+    (trying `.parquet` first, then `.csv.gz`).
     """
     if not _has_parquet_engine():
         raise ImportError(
