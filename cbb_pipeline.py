@@ -29,12 +29,49 @@ FEATURES = [
     "b2b_diff",
 ]
 
+import importlib.util
+import io
+import re
+
+import numpy as np
+import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+FEATURES = [
+    "elo_diff",
+    "adj_off_diff",
+    "adj_def_diff",
+    "adj_net_diff",
+    "two_pt_diff",
+    "three_pt_diff",
+    "three_pa_rate_diff",
+    "tov_diff",
+    "oreb_diff",
+    "ftr_diff",
+    "opp_two_pt_diff",
+    "opp_three_pt_diff",
+    "opp_tov_diff",
+    "opp_oreb_diff",
+    "opp_ftr_diff",
+    "pace_avg",
+    "is_home_court",
+    "rest_diff",
+    "b2b_diff",
+]
+
 SDV_MBB_REPOS = [
     "sportsdataverse/hoopR-mbb-data",
     "sportsdataverse/sportsdataverse-data",
     "sportsdataverse/hoopR-data",
 ]
-TEAM_BOX_TAG = "espn_mens_college_basketball_team_box"
+TEAM_BOX_TAGS = [
+    "espn_mens_college_basketball_team_box",
+    "mbb_team_box",
+    "mens_college_basketball_team_box",
+]
+TEAM_BOX_TAG = TEAM_BOX_TAGS[0]
 
 LEAGUE_AVG_EFF = 105.5
 LEAGUE_AVG_3PT = 0.340
@@ -42,10 +79,7 @@ HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
 
 
 def _has_parquet_engine() -> bool:
-    return (
-        importlib.util.find_spec("pyarrow") is not None
-        or importlib.util.find_spec("fastparquet") is not None
-    )
+    return importlib.util.find_spec("pyarrow") is not None
 
 
 def _build_http_session() -> requests.Session:
@@ -53,7 +87,7 @@ def _build_http_session() -> requests.Session:
     session = requests.Session()
     session.headers.update(
         {
-            "User-Agent": "Mozilla/5.0 (compatible; NCAA-CBB-Predictor/1.0)",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Accept": "*/*",
         }
     )
@@ -70,7 +104,26 @@ def _build_http_session() -> requests.Session:
 
 
 def _fetch_release_asset_map(session: requests.Session, repo: str, tag: str) -> dict[str, str]:
-    """Query GitHub's public Releases API for exact asset download URLs under `repo`."""
+    """
+    Discover exact release asset download URLs via GitHub's non-rate-limited
+    expanded_assets endpoint first, falling back to the GitHub Releases API.
+    """
+    expanded_url = f"https://github.com/{repo}/releases/expanded_assets/{tag}"
+    try:
+        resp = session.get(expanded_url, timeout=10)
+        if resp.status_code == 200:
+            matches = re.findall(
+                rf'href="(/{re.escape(repo)}/releases/download/[^"]+/([^"/]+))"',
+                resp.text,
+            )
+            if matches:
+                return {
+                    fname: f"https://github.com{rel_path}"
+                    for rel_path, fname in matches
+                }
+    except Exception:
+        pass
+
     api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
     try:
         resp = session.get(api_url, timeout=8)
@@ -82,23 +135,6 @@ def _fetch_release_asset_map(session: requests.Session, repo: str, tag: str) -> 
                     for a in assets
                     if a.get("name") and a.get("browser_download_url")
                 }
-    except Exception:
-        pass
-
-    # Fallback: scan repository releases if the tag name changed
-    try:
-        resp = session.get(f"https://api.github.com/repos/{repo}/releases?per_page=30", timeout=8)
-        if resp.status_code == 200:
-            for rel in resp.json():
-                tname = str(rel.get("tag_name", "")).lower()
-                if "team_box" in tname and ("mens_college_basketball" in tname or "mbb" in tname):
-                    assets = rel.get("assets", [])
-                    if assets:
-                        return {
-                            str(a["name"]): str(a["browser_download_url"])
-                            for a in assets
-                            if a.get("name") and a.get("browser_download_url")
-                        }
     except Exception:
         pass
 
@@ -134,6 +170,89 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
             vals = df[col].fillna("").astype(str).str.strip()
             out = out.where(out != "", vals)
     return out
+
+
+def load_seasons(seasons: list[int]) -> pd.DataFrame:
+    """
+    Download SportsDataverse men's college basketball team box scores for `seasons`.
+    """
+    if not _has_parquet_engine():
+        raise ImportError(
+            "pyarrow is required to read SportsDataverse .parquet files. "
+            "Install it with `pip install pyarrow` and add `pyarrow` to requirements.txt."
+        )
+
+    session = _build_http_session()
+
+    asset_maps: list[dict[str, str]] = []
+    for repo in SDV_MBB_REPOS:
+        for tag in TEAM_BOX_TAGS:
+            amap = _fetch_release_asset_map(session, repo, tag)
+            if amap:
+                asset_maps.append(amap)
+
+    frames: list[pd.DataFrame] = []
+    errors: list[str] = []
+
+    for season in sorted(set(seasons)):
+        df = None
+        parquet_err = ""
+        prefixes = ["team_box", "mbb_team_box", "espn_mens_college_basketball_team_box"]
+
+        candidate_urls: list[tuple[str, str]] = []
+        for amap in asset_maps:
+            for ext in (".parquet", ".csv.gz"):
+                for prefix in prefixes:
+                    fname = f"{prefix}_{season}{ext}"
+                    if fname in amap and not any(u == amap[fname] for _, u in candidate_urls):
+                        candidate_urls.append((ext, amap[fname]))
+
+        for repo in SDV_MBB_REPOS:
+            for tag in TEAM_BOX_TAGS:
+                for ext in (".parquet", ".csv.gz"):
+                    for prefix in prefixes:
+                        url = f"https://github.com/{repo}/releases/download/{tag}/{prefix}_{season}{ext}"
+                        if not any(u == url for _, u in candidate_urls):
+                            candidate_urls.append((ext, url))
+
+        for ext, url in candidate_urls:
+            try:
+                resp = session.get(url, timeout=40)
+                resp.raise_for_status()
+                if ext == ".parquet":
+                    df = pd.read_parquet(io.BytesIO(resp.content), engine="pyarrow")
+                else:
+                    df = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
+                if df is not None and not df.empty:
+                    break
+            except Exception as exc:
+                if ext == ".parquet" and not parquet_err:
+                    parquet_err = f"{url} -> {type(exc).__name__}: {exc}"
+                df = None
+
+        # Fallback to official sportsdataverse Python loader if installed
+        if df is None or df.empty:
+            try:
+                from sportsdataverse.mbb import load_mbb_team_box
+
+                sdv_df = load_mbb_team_box(seasons=[int(season)])
+                if sdv_df is not None and len(sdv_df) > 0:
+                    df = sdv_df.to_pandas() if hasattr(sdv_df, "to_pandas") else pd.DataFrame(sdv_df)
+            except Exception as exc:
+                if not parquet_err:
+                    parquet_err = f"sportsdataverse.mbb -> {type(exc).__name__}: {exc}"
+
+        if df is not None and not df.empty:
+            df["season"] = int(season)
+            frames.append(df)
+        else:
+            errors.append(f"season {season} ({parquet_err or 'No matching release asset found'})")
+
+    if not frames:
+        detail = " | ".join(errors) if errors else "Unknown network error"
+        raise RuntimeError(f"No SportsDataverse season files could be downloaded: {detail}")
+
+    return pd.concat(frames, ignore_index=True)
 
 
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
