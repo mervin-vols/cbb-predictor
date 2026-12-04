@@ -1,3 +1,4 @@
+import importlib.util
 import io
 
 import numpy as np
@@ -33,13 +34,20 @@ LEAGUE_AVG_3PT = 0.340
 HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
 
 
+def _has_parquet_engine() -> bool:
+    return (
+        importlib.util.find_spec("pyarrow") is not None
+        or importlib.util.find_spec("fastparquet") is not None
+    )
+
+
 def _build_http_session() -> requests.Session:
     """Create a resilient HTTP session with retries and a standard User-Agent."""
     session = requests.Session()
     session.headers.update(
         {
             "User-Agent": "Mozilla/5.0 (compatible; NCAA-CBB-Predictor/1.0)",
-            "Accept": "application/octet-stream,*/*",
+            "Accept": "*/*",
         }
     )
     retry = Retry(
@@ -52,6 +60,13 @@ def _build_http_session() -> requests.Session:
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+
+def _to_bool_series(s: pd.Series) -> pd.Series:
+    """Safely convert boolean or string ('TRUE'/'FALSE'/'1'/'0') columns to bool."""
+    if pd.api.types.is_bool_dtype(s):
+        return s.fillna(False)
+    return s.fillna(False).astype(str).str.strip().str.lower().isin({"true", "1", "t", "yes"})
 
 
 def _pick_col(df: pd.DataFrame, candidates: list[str], default: float = 0.0) -> pd.Series:
@@ -79,30 +94,52 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
 
 
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
-    """Download SportsDataverse men's college basketball team box scores for `seasons`."""
+    """
+    Download SportsDataverse men's college basketball team box scores for `seasons`.
+    Tries `.parquet` first when a Parquet engine is installed and automatically
+    falls back to `.csv.gz` if Parquet is unavailable.
+    """
     session = _build_http_session()
+    use_parquet = _has_parquet_engine()
+    base_url = (
+        "https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
+        "espn_mens_college_basketball_team_box"
+    )
+
     frames: list[pd.DataFrame] = []
     errors: list[str] = []
 
     for season in sorted(set(seasons)):
-        url = (
-            "https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
-            f"espn_mens_college_basketball_team_box/team_box_{season}.parquet"
-        )
-        try:
-            resp = session.get(url, timeout=30)
-            resp.raise_for_status()
-            df = pd.read_parquet(io.BytesIO(resp.content))
+        df = None
+        season_errs: list[str] = []
+
+        if use_parquet:
+            pq_url = f"{base_url}/team_box_{season}.parquet"
+            try:
+                resp = session.get(pq_url, timeout=30)
+                resp.raise_for_status()
+                df = pd.read_parquet(io.BytesIO(resp.content))
+            except Exception as exc:
+                season_errs.append(f"parquet: {type(exc).__name__} - {exc}")
+
+        if df is None:
+            csv_url = f"{base_url}/team_box_{season}.csv.gz"
+            try:
+                resp = session.get(csv_url, timeout=45)
+                resp.raise_for_status()
+                df = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
+            except Exception as exc:
+                season_errs.append(f"csv.gz: {type(exc).__name__} - {exc}")
+
+        if df is not None and not df.empty:
             df["season"] = int(season)
             frames.append(df)
-        except Exception as exc:
-            msg = f"season {season}: {type(exc).__name__} - {exc}"
-            errors.append(msg)
-            print(f"Warning: skipping {msg}")
+        else:
+            errors.append(f"season {season} ({'; '.join(season_errs)})")
 
     if not frames:
         detail = " | ".join(errors) if errors else "Unknown network error"
-        raise RuntimeError(f"No SportsDataverse season files could be downloaded ({detail}).")
+        raise RuntimeError(f"No SportsDataverse season files could be downloaded: {detail}")
 
     return pd.concat(frames, ignore_index=True)
 
@@ -170,7 +207,7 @@ def _compute_season_opponent_adjusted_eff(
     pre_adj_def = np.zeros(len(s_df), dtype=float)
 
     dates = s_df["game_date"].to_numpy()
-    unique_dates, start_indices = np.unique(dates, return_index=True)
+    _, start_indices = np.unique(dates, return_index=True)
 
     for d_idx, start_pos in enumerate(start_indices):
         end_pos = start_indices[d_idx + 1] if d_idx + 1 < len(start_indices) else len(s_df)
@@ -212,7 +249,7 @@ def _compute_season_opponent_adjusted_eff(
     final_off = prior_off.copy()
     final_def = prior_def.copy()
     for _ in range(n_iters):
-        opp_def_safe = np.clip(final_def[o_slice], 65.0, 150.0) if False else np.clip(final_def[o_idx], 65.0, 150.0)
+        opp_def_safe = np.clip(final_def[o_idx], 65.0, 150.0)
         opp_off_safe = np.clip(final_off[o_idx], 65.0, 150.0)
         g_adj_off = raw_off_neutral * (league_eff / opp_def_safe)
         g_adj_def = raw_def_neutral * (league_eff / opp_off_safe)
@@ -277,7 +314,7 @@ def engineer_team_rolling_features(
     home_away = df.get("team_home_away", pd.Series("away", index=df.index)).astype(str).str.lower()
     df["is_home"] = home_away == "home"
     df["neutral_site"] = (
-        df["neutral_site"].fillna(False).astype(bool) if "neutral_site" in df.columns else False
+        _to_bool_series(df["neutral_site"]) if "neutral_site" in df.columns else False
     )
 
     df["pts"] = _pick_col(df, ["team_score", "points"])
