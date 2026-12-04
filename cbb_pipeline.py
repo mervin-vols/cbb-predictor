@@ -1,36 +1,5 @@
 import importlib.util
 import io
-
-import numpy as np
-import pandas as pd
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-
-FEATURES = [
-    "elo_diff",
-    "adj_off_diff",
-    "adj_def_diff",
-    "adj_net_diff",
-    "two_pt_diff",
-    "three_pt_diff",
-    "three_pa_rate_diff",
-    "tov_diff",
-    "oreb_diff",
-    "ftr_diff",
-    "opp_two_pt_diff",
-    "opp_three_pt_diff",
-    "opp_tov_diff",
-    "opp_oreb_diff",
-    "opp_ftr_diff",
-    "pace_avg",
-    "is_home_court",
-    "rest_diff",
-    "b2b_diff",
-]
-
-import importlib.util
-import io
 import re
 
 import numpy as np
@@ -62,16 +31,11 @@ FEATURES = [
 ]
 
 SDV_MBB_REPOS = [
-    "sportsdataverse/hoopR-mbb-data",
     "sportsdataverse/sportsdataverse-data",
+    "sportsdataverse/hoopR-mbb-data",
     "sportsdataverse/hoopR-data",
 ]
-TEAM_BOX_TAGS = [
-    "espn_mens_college_basketball_team_box",
-    "mbb_team_box",
-    "mens_college_basketball_team_box",
-]
-TEAM_BOX_TAG = TEAM_BOX_TAGS[0]
+TEAM_BOX_TAG = "espn_mens_college_basketball_team_boxscores"
 
 LEAGUE_AVG_EFF = 105.5
 LEAGUE_AVG_3PT = 0.340
@@ -79,7 +43,10 @@ HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
 
 
 def _has_parquet_engine() -> bool:
-    return importlib.util.find_spec("pyarrow") is not None
+    return (
+        importlib.util.find_spec("pyarrow") is not None
+        or importlib.util.find_spec("fastparquet") is not None
+    )
 
 
 def _build_http_session() -> requests.Session:
@@ -174,96 +141,13 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
 
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
     """
-    Download SportsDataverse men's college basketball team box scores for `seasons`.
-    """
-    if not _has_parquet_engine():
-        raise ImportError(
-            "pyarrow is required to read SportsDataverse .parquet files. "
-            "Install it with `pip install pyarrow` and add `pyarrow` to requirements.txt."
-        )
-
-    session = _build_http_session()
-
-    asset_maps: list[dict[str, str]] = []
-    for repo in SDV_MBB_REPOS:
-        for tag in TEAM_BOX_TAGS:
-            amap = _fetch_release_asset_map(session, repo, tag)
-            if amap:
-                asset_maps.append(amap)
-
-    frames: list[pd.DataFrame] = []
-    errors: list[str] = []
-
-    for season in sorted(set(seasons)):
-        df = None
-        parquet_err = ""
-        prefixes = ["team_box", "mbb_team_box", "espn_mens_college_basketball_team_box"]
-
-        candidate_urls: list[tuple[str, str]] = []
-        for amap in asset_maps:
-            for ext in (".parquet", ".csv.gz"):
-                for prefix in prefixes:
-                    fname = f"{prefix}_{season}{ext}"
-                    if fname in amap and not any(u == amap[fname] for _, u in candidate_urls):
-                        candidate_urls.append((ext, amap[fname]))
-
-        for repo in SDV_MBB_REPOS:
-            for tag in TEAM_BOX_TAGS:
-                for ext in (".parquet", ".csv.gz"):
-                    for prefix in prefixes:
-                        url = f"https://github.com/{repo}/releases/download/{tag}/{prefix}_{season}{ext}"
-                        if not any(u == url for _, u in candidate_urls):
-                            candidate_urls.append((ext, url))
-
-        for ext, url in candidate_urls:
-            try:
-                resp = session.get(url, timeout=40)
-                resp.raise_for_status()
-                if ext == ".parquet":
-                    df = pd.read_parquet(io.BytesIO(resp.content), engine="pyarrow")
-                else:
-                    df = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
-                if df is not None and not df.empty:
-                    break
-            except Exception as exc:
-                if ext == ".parquet" and not parquet_err:
-                    parquet_err = f"{url} -> {type(exc).__name__}: {exc}"
-                df = None
-
-        # Fallback to official sportsdataverse Python loader if installed
-        if df is None or df.empty:
-            try:
-                from sportsdataverse.mbb import load_mbb_team_box
-
-                sdv_df = load_mbb_team_box(seasons=[int(season)])
-                if sdv_df is not None and len(sdv_df) > 0:
-                    df = sdv_df.to_pandas() if hasattr(sdv_df, "to_pandas") else pd.DataFrame(sdv_df)
-            except Exception as exc:
-                if not parquet_err:
-                    parquet_err = f"sportsdataverse.mbb -> {type(exc).__name__}: {exc}"
-
-        if df is not None and not df.empty:
-            df["season"] = int(season)
-            frames.append(df)
-        else:
-            errors.append(f"season {season} ({parquet_err or 'No matching release asset found'})")
-
-    if not frames:
-        detail = " | ".join(errors) if errors else "Unknown network error"
-        raise RuntimeError(f"No SportsDataverse season files could be downloaded: {detail}")
-
-    return pd.concat(frames, ignore_index=True)
-
-
-def load_seasons(seasons: list[int]) -> pd.DataFrame:
-    """
     Download SportsDataverse men's college basketball team box scores for `seasons`
-    (trying `.parquet` first, then `.csv.gz`).
+    from `sportsdataverse/sportsdataverse-data` (`espn_mens_college_basketball_team_boxscores`).
     """
     if not _has_parquet_engine():
         raise ImportError(
             "No Parquet engine found. Install pyarrow (`pip install pyarrow`) "
-            "to load SportsDataverse .parquet files."
+            "and add `pyarrow` to requirements.txt."
         )
 
     session = _build_http_session()
@@ -280,7 +164,7 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
 
     for season in sorted(set(seasons)):
         df = None
-        last_err = ""
+        parquet_err = ""
         extensions = [".parquet", ".csv.gz"]
         prefixes = ["team_box", "mbb_team_box"]
 
@@ -313,14 +197,15 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
                 if df is not None and not df.empty:
                     break
             except Exception as exc:
-                last_err = f"{url} -> {type(exc).__name__}: {exc}"
+                if ext == ".parquet" and not parquet_err:
+                    parquet_err = f"{url} -> {type(exc).__name__}: {exc}"
                 df = None
 
         if df is not None and not df.empty:
             df["season"] = int(season)
             frames.append(df)
         else:
-            errors.append(f"season {season} ({last_err})")
+            errors.append(f"season {season} ({parquet_err or 'No matching asset found'})")
 
     if not frames:
         detail = " | ".join(errors) if errors else "Unknown network error"
