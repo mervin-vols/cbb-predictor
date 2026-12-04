@@ -140,8 +140,13 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
     Download SportsDataverse men's college basketball team box scores for `seasons`
     from `sportsdataverse/hoopR-data` (trying `.parquet` first, then `.csv.gz`).
     """
+    if not _has_parquet_engine():
+        raise ImportError(
+            "No Parquet engine found. Install pyarrow (`pip install pyarrow`) "
+            "to load SportsDataverse .parquet files."
+        )
+
     session = _build_http_session()
-    use_parquet = _has_parquet_engine()
 
     asset_maps: dict[str, dict[str, str]] = {}
     for repo in SDV_MBB_REPOS:
@@ -156,7 +161,7 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
     for season in sorted(set(seasons)):
         df = None
         last_err = ""
-        extensions = [".parquet", ".csv.gz"] if use_parquet else [".csv.gz"]
+        extensions = [".parquet", ".csv.gz"]
         prefixes = ["team_box", "mbb_team_box"]
 
         candidate_urls: list[tuple[str, str]] = []
