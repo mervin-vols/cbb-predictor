@@ -1,5 +1,6 @@
 streamlit
 pandas
 numpy
-pyarrow
 scikit-learn
+requests
+pyarrow
