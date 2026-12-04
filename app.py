@@ -23,6 +23,7 @@ from sklearn.preprocessing import StandardScaler
 
 from cbb_pipeline import (
     FEATURES,
+    SDV_MBB_REPOS,
     _build_http_session,
     _has_parquet_engine,
     _to_bool_series,
@@ -153,24 +154,29 @@ def get_raw_data(seasons: tuple[int, ...]) -> pd.DataFrame:
 @st.cache_data(ttl=21600, show_spinner="Loading backup schedule...")
 def load_sdv_schedule(season: int) -> pd.DataFrame:
     session = _build_http_session()
-    base_url = (
-        "https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
-        "espn_mens_college_basketball_schedules"
-    )
+    tag = "espn_mens_college_basketball_schedules"
+    extensions = [".parquet", ".csv.gz"] if _has_parquet_engine() else [".csv.gz"]
     sched = None
 
-    if _has_parquet_engine():
-        try:
-            resp = session.get(f"{base_url}/mbb_schedule_{season}.parquet", timeout=30)
-            resp.raise_for_status()
-            sched = pd.read_parquet(io.BytesIO(resp.content))
-        except Exception:
-            sched = None
+    for repo in SDV_MBB_REPOS:
+        for ext in extensions:
+            url = f"https://github.com/{repo}/releases/download/{tag}/mbb_schedule_{season}{ext}"
+            try:
+                resp = session.get(url, timeout=30)
+                resp.raise_for_status()
+                if ext == ".parquet":
+                    sched = pd.read_parquet(io.BytesIO(resp.content))
+                else:
+                    sched = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
+                if sched is not None and not sched.empty:
+                    break
+            except Exception:
+                sched = None
+        if sched is not None and not sched.empty:
+            break
 
-    if sched is None:
-        resp = session.get(f"{base_url}/mbb_schedule_{season}.csv.gz", timeout=45)
-        resp.raise_for_status()
-        sched = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
+    if sched is None or sched.empty:
+        raise RuntimeError(f"Could not download SportsDataverse schedule for season {season}.")
 
     if "game_date_time" in sched.columns:
         dt = pd.to_datetime(sched["game_date_time"], errors="coerce", utc=True)
@@ -370,8 +376,9 @@ def build_pipeline_artifacts(
         & (games["games_played_away"] >= min_games)
     ].dropna(subset=FEATURES + ["point_margin", "home_win"])
 
-    train = clean[clean["season"] < test_season]
-    test = clean[clean["season"] == test_season]
+    eval_season = test_season if (clean["season"] == test_season).any() else int(clean["season"].max())
+    train = clean[clean["season"] < eval_season]
+    test = clean[clean["season"] == eval_season]
 
     eval_margin = Pipeline([("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=RIDGE_ALPHAS))])
     eval_win = Pipeline(
@@ -385,6 +392,7 @@ def build_pipeline_artifacts(
     pred_prob = eval_win.predict_proba(test[FEATURES])[:, 1]
 
     metrics = {
+        "eval_season": eval_season,
         "test_games": len(test),
         "mae": mean_absolute_error(test["point_margin"], pred_margin),
         "rmse": root_mean_squared_error(test["point_margin"], pred_margin),
@@ -394,7 +402,7 @@ def build_pipeline_artifacts(
         "best_alpha": float(eval_margin.named_steps["ridge"].alpha_),
     }
 
-    live_train = clean if include_live_season_in_fit else clean[clean["season"] <= test_season]
+    live_train = clean if include_live_season_in_fit else clean[clean["season"] <= eval_season]
     margin_model = Pipeline([("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=RIDGE_ALPHAS))])
     win_model = Pipeline(
         [("scaler", StandardScaler()), ("logreg", LogisticRegression(C=0.25, max_iter=1000))]
@@ -652,10 +660,17 @@ try:
     )
 except Exception as exc:
     st.error(f"Data pipeline initialization error: {exc}")
-    st.info(
-        "Verify `pyarrow` is listed in `requirements.txt` and click **Refresh Latest Data & Lines** in the sidebar."
-    )
     st.stop()
+
+available_seasons = sorted(latest_stats["season"].unique())
+active_rating_season = (
+    current_season if current_season in available_seasons else int(max(available_seasons))
+)
+if active_rating_season != current_season:
+    st.info(
+        f"Season {current_season} box scores are not published yet on SportsDataverse; "
+        f"displaying {active_rating_season} team ratings."
+    )
 
 st.caption(
     f"SportsDataverse D1 box scores through {latest_date.strftime('%B %d, %Y')} • "
@@ -663,7 +678,7 @@ st.caption(
 )
 
 pool = (
-    latest_stats[latest_stats["season"] == current_season]
+    latest_stats[latest_stats["season"] == active_rating_season]
     .dropna(subset=["adj_off_eff", "adj_def_eff", "roll_two_pt_pct", "roll_poss"])
     .copy()
 )
@@ -720,7 +735,7 @@ with tab_today:
 
     if not espn_games:
         try:
-            sdv_sched = load_sdv_schedule(current_season)
+            sdv_sched = load_sdv_schedule(active_rating_season)
             day_sdv = sdv_sched[sdv_sched["slate_date"] == selected_date]
             for _, g in day_sdv.iterrows():
                 if pd.isna(g["home_id_int"]) or pd.isna(g["away_id_int"]):
@@ -1038,7 +1053,7 @@ with tab_daily:
         st.warning("Please select a range of 45 days or fewer so ESPN historical odds load quickly.")
     else:
         oos_lookup = build_out_of_sample_lookup(
-            games_df, current_season, ewm_span, float(prior_weight), min_games
+            games_df, active_rating_season, ewm_span, float(prior_weight), min_games
         )
 
         completed_games: list[dict] = []
@@ -1331,7 +1346,7 @@ with tab_daily:
 
 # === TAB 4: POWER RANKINGS ===
 with tab_rankings:
-    st.subheader(f"{current_season} Season Power Rankings (Opponent-Adjusted)")
+    st.subheader(f"{active_rating_season} Season Power Rankings (Opponent-Adjusted)")
     min_gp_rank = st.slider("Minimum Games Played", 1, 15, 3)
 
     ranked = (
@@ -1384,9 +1399,9 @@ with tab_rankings:
 
 # === TAB 5: BACKTEST PERFORMANCE ===
 with tab_backtest:
-    st.subheader("Walk-Forward Out-of-Sample Evaluation (2026 Season)")
+    st.subheader(f"Walk-Forward Out-of-Sample Evaluation ({metrics['eval_season']} Season)")
     st.caption(
-        f"Trained strictly on 2022–2025 seasons • Evaluated on {metrics['test_games']:,} D1 games • "
+        f"Trained strictly on seasons prior to {metrics['eval_season']} • Evaluated on {metrics['test_games']:,} D1 games • "
         f"RidgeCV Optimal α = {metrics['best_alpha']:.1f}"
     )
 
