@@ -1,4 +1,5 @@
 import html
+import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -22,6 +23,9 @@ from sklearn.preprocessing import StandardScaler
 
 from cbb_pipeline import (
     FEATURES,
+    _build_http_session,
+    _has_parquet_engine,
+    _to_bool_series,
     build_feature_row,
     build_matchups_with_elo,
     compute_days_rest,
@@ -85,7 +89,7 @@ def _parse_espn_home_spread(odds_obj: dict, home_abbr: str, away_abbr: str) -> f
     raw_spread = odds_obj.get("spread")
     details = str(odds_obj.get("details") or "").strip().upper()
 
-    if details and details.upper() != "EVEN":
+    if details and details != "EVEN":
         parts = details.split()
         if len(parts) >= 2:
             fav_abbr = parts[0]
@@ -148,11 +152,25 @@ def get_raw_data(seasons: tuple[int, ...]) -> pd.DataFrame:
 
 @st.cache_data(ttl=21600, show_spinner="Loading backup schedule...")
 def load_sdv_schedule(season: int) -> pd.DataFrame:
-    url = (
+    session = _build_http_session()
+    base_url = (
         "https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
-        f"espn_mens_college_basketball_schedules/mbb_schedule_{season}.parquet"
+        "espn_mens_college_basketball_schedules"
     )
-    sched = pd.read_parquet(url)
+    sched = None
+
+    if _has_parquet_engine():
+        try:
+            resp = session.get(f"{base_url}/mbb_schedule_{season}.parquet", timeout=30)
+            resp.raise_for_status()
+            sched = pd.read_parquet(io.BytesIO(resp.content))
+        except Exception:
+            sched = None
+
+    if sched is None:
+        resp = session.get(f"{base_url}/mbb_schedule_{season}.csv.gz", timeout=45)
+        resp.raise_for_status()
+        sched = pd.read_csv(io.BytesIO(resp.content), compression="gzip", low_memory=False)
 
     if "game_date_time" in sched.columns:
         dt = pd.to_datetime(sched["game_date_time"], errors="coerce", utc=True)
@@ -171,7 +189,7 @@ def load_sdv_schedule(season: int) -> pd.DataFrame:
     sched["home_id_int"] = pd.to_numeric(sched[home_id_col], errors="coerce").astype("Int64")
     sched["away_id_int"] = pd.to_numeric(sched[away_id_col], errors="coerce").astype("Int64")
     sched["is_neutral"] = (
-        sched["neutral_site"].fillna(False).astype(bool) if "neutral_site" in sched.columns else False
+        _to_bool_series(sched["neutral_site"]) if "neutral_site" in sched.columns else False
     )
     return sched
 
@@ -376,7 +394,6 @@ def build_pipeline_artifacts(
         "best_alpha": float(eval_margin.named_steps["ridge"].alpha_),
     }
 
-    # Fit live prediction models on historical data (plus current season once sample size matures)
     live_train = clean if include_live_season_in_fit else clean[clean["season"] <= test_season]
     margin_model = Pipeline([("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=RIDGE_ALPHAS))])
     win_model = Pipeline(
@@ -624,14 +641,21 @@ with st.sidebar:
         st.rerun()
 
 seasons_to_load = (2022, 2023, 2024, 2025, 2026, 2027)
-games_df, latest_stats, current_elos, margin_model, win_model, metrics, latest_date = build_pipeline_artifacts(
-    seasons=seasons_to_load,
-    test_season=2026,
-    ewm_span=ewm_span,
-    prior_weight=float(prior_weight),
-    min_games=min_games,
-    include_live_season_in_fit=include_live_season,
-)
+try:
+    games_df, latest_stats, current_elos, margin_model, win_model, metrics, latest_date = build_pipeline_artifacts(
+        seasons=seasons_to_load,
+        test_season=2026,
+        ewm_span=ewm_span,
+        prior_weight=float(prior_weight),
+        min_games=min_games,
+        include_live_season_in_fit=include_live_season,
+    )
+except Exception as exc:
+    st.error(f"Data pipeline initialization error: {exc}")
+    st.info(
+        "Verify `pyarrow` is listed in `requirements.txt` and click **Refresh Latest Data & Lines** in the sidebar."
+    )
+    st.stop()
 
 st.caption(
     f"SportsDataverse D1 box scores through {latest_date.strftime('%B %d, %Y')} • "
@@ -1055,7 +1079,6 @@ with tab_daily:
 
             espn_spread = g["home_point"]
 
-            # 1. Straight-Up (SU) Outcome Check
             model_picked_home = model_home_margin > 0
             actual_home_won = actual_home_margin > 0
             model_su_correct = model_picked_home == actual_home_won
@@ -1065,7 +1088,6 @@ with tab_daily:
                 espn_picked_home = espn_spread < 0
                 espn_su_correct = espn_picked_home == actual_home_won
 
-            # 2. Against-The-Spread (ATS) Comparison vs. ESPN
             model_edge = None
             ats_pick = None
             ats_result = None
