@@ -1,5 +1,10 @@
+import io
+
 import numpy as np
 import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 FEATURES = [
     "elo_diff",
@@ -28,6 +33,27 @@ LEAGUE_AVG_3PT = 0.340
 HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
 
 
+def _build_http_session() -> requests.Session:
+    """Create a resilient HTTP session with retries and a standard User-Agent."""
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": "Mozilla/5.0 (compatible; NCAA-CBB-Predictor/1.0)",
+            "Accept": "application/octet-stream,*/*",
+        }
+    )
+    retry = Retry(
+        total=3,
+        backoff_factor=1.0,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
 def _pick_col(df: pd.DataFrame, candidates: list[str], default: float = 0.0) -> pd.Series:
     """Return the first matching numeric column from `candidates`, or a default series."""
     for col in candidates:
@@ -54,21 +80,29 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
 
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
     """Download SportsDataverse men's college basketball team box scores for `seasons`."""
+    session = _build_http_session()
     frames: list[pd.DataFrame] = []
+    errors: list[str] = []
+
     for season in sorted(set(seasons)):
         url = (
             "https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
             f"espn_mens_college_basketball_team_box/team_box_{season}.parquet"
         )
         try:
-            df = pd.read_parquet(url)
+            resp = session.get(url, timeout=30)
+            resp.raise_for_status()
+            df = pd.read_parquet(io.BytesIO(resp.content))
             df["season"] = int(season)
             frames.append(df)
         except Exception as exc:
-            print(f"Warning: skipping season {season} ({exc})")
+            msg = f"season {season}: {type(exc).__name__} - {exc}"
+            errors.append(msg)
+            print(f"Warning: skipping {msg}")
 
     if not frames:
-        raise RuntimeError("No SportsDataverse season files could be downloaded.")
+        detail = " | ".join(errors) if errors else "Unknown network error"
+        raise RuntimeError(f"No SportsDataverse season files could be downloaded ({detail}).")
 
     return pd.concat(frames, ignore_index=True)
 
@@ -79,13 +113,11 @@ def _identify_d1_teams(df: pd.DataFrame) -> dict[int, set[int]]:
     do not distort possessions, efficiency, or Elo ratings.
     """
     counts = df.groupby(["season", "team_id"])["game_id"].nunique().reset_index(name="gp")
-    # Teams with >= 12 games in any completed season are established D1 programs
     established_d1 = set(counts[counts["gp"] >= 12]["team_id"].astype(int).unique())
 
     d1_by_season: dict[int, set[int]] = {}
     for season, grp in counts.groupby("season"):
         max_gp = int(grp["gp"].max())
-        # In early-season active play, require at least 3 games and 35% of the schedule max
         min_active_gp = max(3, int(round(0.35 * max_gp)))
         active_ids = set(grp[grp["gp"] >= min_active_gp]["team_id"].astype(int).unique())
         season_ids = set(grp["team_id"].astype(int).unique())
@@ -114,7 +146,6 @@ def _compute_season_opponent_adjusted_eff(
     n_teams = len(teams)
     team_to_idx = {int(tid): i for i, tid in enumerate(teams)}
 
-    # Default prior for teams without prior-season history is slightly below D1 mean
     default_prior_off = league_eff - 1.5
     default_prior_def = league_eff + 1.5
     prior_off = np.array(
@@ -127,7 +158,6 @@ def _compute_season_opponent_adjusted_eff(
     t_idx = s_df["team_id"].map(team_to_idx).to_numpy(dtype=np.int64)
     o_idx = s_df["opponent_team_id"].map(team_to_idx).to_numpy(dtype=np.int64)
 
-    # Adjust raw game efficiency to neutral-floor equivalent before iterative solving
     hca_signed = np.where(
         s_df["neutral_site"].to_numpy(dtype=bool),
         0.0,
@@ -178,12 +208,11 @@ def _compute_season_opponent_adjusted_eff(
     s_df["pre_adj_def"] = pre_adj_def
     s_df["pre_adj_net"] = pre_adj_off - pre_adj_def
 
-    # Final full-season solve (through the latest completed game) for current/next-season ratings
     gp_all = np.bincount(t_idx, minlength=n_teams).astype(float)
     final_off = prior_off.copy()
     final_def = prior_def.copy()
     for _ in range(n_iters):
-        opp_def_safe = np.clip(final_def[o_idx], 65.0, 150.0)
+        opp_def_safe = np.clip(final_def[o_slice], 65.0, 150.0) if False else np.clip(final_def[o_idx], 65.0, 150.0)
         opp_off_safe = np.clip(final_off[o_idx], 65.0, 150.0)
         g_adj_off = raw_off_neutral * (league_eff / opp_def_safe)
         g_adj_def = raw_def_neutral * (league_eff / opp_off_safe)
@@ -197,7 +226,6 @@ def _compute_season_opponent_adjusted_eff(
     end_off_map = {int(teams[i]): float(final_off[i]) for i in range(n_teams)}
     end_def_map = {int(teams[i]): float(final_def[i]) for i in range(n_teams)}
 
-    # Regress 40% toward league mean when carrying forward to the next season's preseason prior
     next_prior_off = {
         tid: 0.60 * val + 0.40 * league_eff for tid, val in end_off_map.items()
     }
@@ -232,7 +260,6 @@ def engineer_team_rolling_features(
     df["opponent_team_id"] = df["opponent_team_id"].astype(int)
     df["team_name"] = _resolve_team_names(df)
 
-    # Filter out non-D1 opponents
     d1_by_season = _identify_d1_teams(df)
     keep_mask = df.apply(
         lambda r: (
@@ -243,7 +270,6 @@ def engineer_team_rolling_features(
     )
     df = df[keep_mask].copy()
 
-    # Deduplicate team-game rows and keep complete 2-team D1 games
     df = df.drop_duplicates(subset=["season", "game_id", "team_id"], keep="last")
     game_counts = df.groupby(["season", "game_id"])["team_id"].transform("count")
     df = df[game_counts == 2].copy()
@@ -254,7 +280,6 @@ def engineer_team_rolling_features(
         df["neutral_site"].fillna(False).astype(bool) if "neutral_site" in df.columns else False
     )
 
-    # Extract standardized box-score counts
     df["pts"] = _pick_col(df, ["team_score", "points"])
     df["fgm"] = _pick_col(df, ["field_goals_made"])
     df["fga"] = _pick_col(df, ["field_goals_attempted"])
@@ -269,7 +294,6 @@ def engineer_team_rolling_features(
     game_counts = df.groupby(["season", "game_id"])["team_id"].transform("count")
     df = df[game_counts == 2].copy()
 
-    # Self-join opponent box-score stats for symmetrical possessions & defensive Four Factors
     opp_cols = df[
         [
             "season",
@@ -301,14 +325,12 @@ def engineer_team_rolling_features(
     )
     df = df.merge(opp_cols, on=["season", "game_id", "opponent_team_id"], how="inner")
 
-    # Symmetrical game possessions & raw efficiency
     team_poss = df["fga"] - df["oreb"] + df["tov"] + 0.475 * df["fta"]
     opp_poss = df["opp_fga"] - df["opp_oreb"] + df["opp_tov"] + 0.475 * df["opp_fta"]
     df["poss"] = (0.5 * (team_poss + opp_poss)).clip(lower=45.0)
     df["raw_off_eff"] = (100.0 * df["pts"] / df["poss"]).clip(45.0, 165.0)
     df["raw_def_eff"] = (100.0 * df["opp_pts"] / df["poss"]).clip(45.0, 165.0)
 
-    # Split 2PT / 3PT & Offensive Four Factors
     two_m = (df["fgm"] - df["tpm"]).clip(lower=0.0)
     two_a = (df["fga"] - df["tpa"]).clip(lower=1.0)
     df["two_pt_pct"] = two_m / two_a
@@ -319,7 +341,6 @@ def engineer_team_rolling_features(
     df["oreb_rate"] = df["oreb"] / (df["oreb"] + df["opp_dreb"]).clip(lower=1.0)
     df["ft_rate"] = df["fta"] / df["fga"].clip(lower=1.0)
 
-    # Opponent-Allowed Defensive Four Factors
     opp_two_m = (df["opp_fgm"] - df["opp_tpm"]).clip(lower=0.0)
     opp_two_a = (df["opp_fga"] - df["opp_tpa"]).clip(lower=1.0)
     df["opp_two_pt_pct"] = opp_two_m / opp_two_a
@@ -329,16 +350,13 @@ def engineer_team_rolling_features(
     df["opp_oreb_rate"] = df["opp_oreb"] / (df["opp_oreb"] + df["dreb"]).clip(lower=1.0)
     df["opp_ft_rate"] = df["opp_fta"] / df["opp_fga"].clip(lower=1.0)
 
-    # Sort chronologically for leak-free shifting and iterative opponent adjustment
     df = df.sort_values(["season", "game_date", "game_id", "team_id"]).reset_index(drop=True)
 
-    # Compute rest days per team within each season
     prev_game_date = df.groupby(["season", "team_id"])["game_date"].shift(1)
     df["days_rest"] = (df["game_date"] - prev_game_date).dt.days.fillna(7.0).clip(1.0, 7.0)
     df["is_b2b"] = (df["days_rest"] == 1.0).astype(float)
     df["games_played"] = df.groupby(["season", "team_id"]).cumcount()
 
-    # Rolling EWMA stats strictly BEFORE each game (shift(1)) + current post-game state
     stat_cols = [
         "raw_off_eff",
         "raw_def_eff",
@@ -367,7 +385,6 @@ def engineer_team_rolling_features(
             lambda s: s.ewm(span=ewm_span, min_periods=1).mean()
         )
 
-    # Shrink noisy 3PT% toward D1 mean (k = 12 games)
     gp_pre = df["games_played"].astype(float)
     df["roll_reg_three_pt_pct"] = (
         gp_pre * df["roll_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
@@ -384,7 +401,6 @@ def engineer_team_rolling_features(
         gp_cur * df["cur_opp_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
     ) / (gp_cur + 12.0)
 
-    # Iterative opponent-adjusted efficiency across seasons with decaying preseason priors
     season_frames: list[pd.DataFrame] = []
     prior_off_map: dict[int, float] = {}
     prior_def_map: dict[int, float] = {}
@@ -403,7 +419,6 @@ def engineer_team_rolling_features(
     rolled = pd.concat(season_frames, ignore_index=True)
     rolled = rolled.sort_values(["season", "game_date", "game_id", "team_id"]).reset_index(drop=True)
 
-    # Build latest per-team snapshot for live predictions and Power Rankings
     latest_rows = (
         rolled.sort_values(["season", "game_date", "game_id"])
         .groupby(["season", "team_id"], as_index=False)
@@ -455,7 +470,6 @@ def build_matchups_with_elo(
     home_df = rolled[rolled["is_home"]].copy()
     away_df = rolled[~rolled["is_home"]].copy()
 
-    # Fallback if a neutral-site game had both rows marked away
     if len(home_df) < 0.45 * len(rolled):
         sorted_r = rolled.sort_values(["season", "game_date", "game_id", "team_id"])
         home_df = sorted_r.groupby(["season", "game_id"], as_index=False).nth(1)
@@ -478,7 +492,6 @@ def build_matchups_with_elo(
     for idx, row in games.iterrows():
         s = int(row["season"])
         if prev_season is not None and s != prev_season:
-            # Regress 30% toward 1500 between seasons
             elo_map = {
                 tid: 0.70 * rating + 0.30 * base_elo for tid, rating in elo_map.items()
             }
@@ -499,7 +512,6 @@ def build_matchups_with_elo(
         margin = float(row["pts_home"] - row["pts_away"])
         actual_home = 1.0 if margin > 0 else (0.5 if margin == 0 else 0.0)
 
-        # FiveThirtyEight diminishing-returns Margin-of-Victory multiplier
         mov_mult = ((abs(margin) + 3.0) ** 0.8) / (7.5 + 0.006 * abs(elo_diff_adj))
         delta = k_factor * mov_mult * (actual_home - exp_home)
 
@@ -510,12 +522,10 @@ def build_matchups_with_elo(
     games["elo_away"] = pre_elo_away
     games["elo_diff"] = games["elo_home"] - games["elo_away"]
 
-    # Opponent-adjusted efficiency differentials
     games["adj_off_diff"] = games["pre_adj_off_home"] - games["pre_adj_off_away"]
     games["adj_def_diff"] = games["pre_adj_def_home"] - games["pre_adj_def_away"]
     games["adj_net_diff"] = games["pre_adj_net_home"] - games["pre_adj_net_away"]
 
-    # Offensive Four Factors differentials (split 2PT / regressed 3PT)
     games["two_pt_diff"] = games["roll_two_pt_pct_home"] - games["roll_two_pt_pct_away"]
     games["three_pt_diff"] = (
         games["roll_reg_three_pt_pct_home"] - games["roll_reg_three_pt_pct_away"]
@@ -527,7 +537,6 @@ def build_matchups_with_elo(
     games["oreb_diff"] = games["roll_oreb_rate_home"] - games["roll_oreb_rate_away"]
     games["ftr_diff"] = games["roll_ft_rate_home"] - games["roll_ft_rate_away"]
 
-    # Opponent-Allowed Defensive Four Factors differentials
     games["opp_two_pt_diff"] = (
         games["roll_opp_two_pt_pct_home"] - games["roll_opp_two_pt_pct_away"]
     )
@@ -540,13 +549,11 @@ def build_matchups_with_elo(
     )
     games["opp_ftr_diff"] = games["roll_opp_ft_rate_home"] - games["roll_opp_ft_rate_away"]
 
-    # Pace, court & rest differentials
     games["pace_avg"] = 0.5 * (games["roll_poss_home"] + games["roll_poss_away"])
     games["is_home_court"] = (~games["neutral_site"]).astype(float)
     games["rest_diff"] = games["days_rest_home"] - games["days_rest_away"]
     games["b2b_diff"] = games["is_b2b_home"] - games["is_b2b_away"]
 
-    # Targets & aliases expected by app.py
     games["team_score_home"] = games["pts_home"]
     games["team_score_away"] = games["pts_away"]
     games["point_margin"] = games["pts_home"] - games["pts_away"]
