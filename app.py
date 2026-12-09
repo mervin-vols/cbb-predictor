@@ -469,9 +469,7 @@ def build_pipeline_artifacts(
         metrics,
         latest_date,
     )
-
-
-@st.cache_resource(ttl=CACHE_TTL, show_spinner=False)
+    @st.cache_resource(ttl=CACHE_TTL, show_spinner=False)
 def build_out_of_sample_lookup(
     _games: pd.DataFrame,
     track_season: int,
@@ -1153,4 +1151,208 @@ with tab_daily:
     with c_bucket:
         daily_edge_filter = st.selectbox(
             "Filter Graded Games by Edge",
-            ["All Graded Games", "2.5+ pts Edge", "4.0+ pts Edge", "6.
+            ["All Graded Games", "2.5+ pts Edge", "4.0+ pts Edge", "6.0+ pts Edge"],
+        )
+
+    oos_lookup = build_out_of_sample_lookup(
+        games_df,
+        track_season,
+        ewm_span,
+        float(prior_weight),
+        min_games,
+        use_market_prior=use_market_prior,
+        archive_count=archived_spread_count,
+        feature_schema=tuple(FEATURES),
+    )
+    completed_games, comp_err = fetch_espn_scoreboard(track_date, backfill_completed_odds=True)
+    if comp_err:
+        st.warning(comp_err)
+
+    eval_rows = []
+    for g in completed_games:
+        if g["state"] != "post" or g["home_score"] is None or g["away_score"] is None:
+            continue
+        gid = str(g["game_id"]).replace(".0", "")
+        if gid not in oos_lookup:
+            continue
+
+        pred = oos_lookup[gid]
+        actual_margin = float(g["home_score"] - g["away_score"])
+        pred_margin = pred["pred_margin"]
+        home_prob = pred["pred_home_prob"]
+
+        home_won = actual_margin > 0
+        pred_home_win = home_prob >= 0.5
+        su_correct = home_won == pred_home_win
+
+        ats_result = "—"
+        abs_edge = 0.0
+        closing_str = "—"
+        if g["home_point"] is not None:
+            hp = float(g["home_point"])
+            closing_str = (
+                "PK"
+                if abs(hp) < 0.05
+                else (f"{g['home_name_espn']} {hp:.1f}" if hp < 0 else f"{g['away_name_espn']} -{hp:.1f}")
+            )
+            vegas_home_margin = -hp
+            model_diff = pred_margin - vegas_home_margin
+            abs_edge = abs(model_diff)
+            actual_cover = actual_margin - vegas_home_margin
+            if abs(actual_cover) < 1e-6:
+                ats_result = "Push"
+            elif abs_edge >= 0.5:
+                picked_home_cover = model_diff > 0
+                actual_home_cover = actual_cover > 0
+                ats_result = "Win" if picked_home_cover == actual_home_cover else "Loss"
+
+        eval_rows.append(
+            {
+                "_abs_edge": abs_edge,
+                "Matchup": f"{g['away_name_espn']} @ {g['home_name_espn']}",
+                "Final Score": f"{g['away_score']}-{g['home_score']}",
+                "Closing Line": closing_str,
+                "Actual Margin": f"{actual_margin:+.0f}",
+                "Model Margin": f"{pred_margin:+.1f}",
+                "Edge (pts)": f"{abs_edge:.1f}" if g["home_point"] is not None else "—",
+                "Abs Error": abs(actual_margin - pred_margin),
+                "Straight-Up": "Hit" if su_correct else "Miss",
+                "ATS Result": ats_result,
+            }
+        )
+
+    if not eval_rows:
+        st.info(
+            f"No matched out-of-sample completed D1 games found for {track_date.strftime('%B %d, %Y')} "
+            f"(requires games meeting the {min_games}-game minimum filter in season {track_season})."
+        )
+    else:
+        full_res_df = pd.DataFrame(eval_rows)
+        su_acc = (full_res_df["Straight-Up"] == "Hit").mean()
+        daily_mae = full_res_df["Abs Error"].mean()
+
+        def _ats_bucket_summary(df_sub: pd.DataFrame, min_e: float) -> tuple[str, str]:
+            sub = df_sub[df_sub["ATS Result"].isin(["Win", "Loss"]) & (df_sub["_abs_edge"] >= min_e)]
+            if sub.empty:
+                return "0-0", "No qualifying plays"
+            wins = int((sub["ATS Result"] == "Win").sum())
+            losses = int((sub["ATS Result"] == "Loss").sum())
+            pct = wins / (wins + losses)
+            return f"{wins}-{losses} ({pct:.0%})", f"{wins + losses} graded plays"
+
+        all_ats_val, all_ats_sub = _ats_bucket_summary(full_res_df, 0.5)
+        b25_val, b25_sub = _ats_bucket_summary(full_res_df, 2.5)
+        b40_val, b40_sub = _ats_bucket_summary(full_res_df, 4.0)
+
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            render_card(
+                "Straight-Up / Slate MAE",
+                f"{su_acc:.1%} / {daily_mae:.1f}",
+                f"{len(full_res_df)} completed D1 games",
+            )
+        with m2:
+            render_card("All ATS (0.5+ Edge)", all_ats_val, all_ats_sub)
+        with m3:
+            render_card("Playable ATS (2.5+ Edge)", b25_val, b25_sub)
+        with m4:
+            render_card("Strong ATS (4.0+ Edge)", b40_val, b40_sub)
+
+        res_df = full_res_df.copy()
+        if daily_edge_filter.startswith("2.5+"):
+            res_df = res_df[res_df["_abs_edge"] >= 2.5]
+        elif daily_edge_filter.startswith("4.0+"):
+            res_df = res_df[res_df["_abs_edge"] >= 4.0]
+        elif daily_edge_filter.startswith("6.0+"):
+            res_df = res_df[res_df["_abs_edge"] >= 6.0]
+
+        res_df["Abs Error"] = res_df["Abs Error"].map(lambda x: f"{x:.1f}")
+        res_df = res_df.drop(columns=["_abs_edge"])
+        st.dataframe(res_df, use_container_width=True, hide_index=True)
+
+
+# === TAB 4: POWER RANKINGS ===
+with tab_rankings:
+    st.subheader(f"{active_rating_season} Division I Power Rankings")
+
+    rank_df = pool.sort_values("adj_net_eff", ascending=False).reset_index(drop=True)
+    rank_df.insert(0, "Rank", np.arange(1, len(rank_df) + 1))
+
+    display_ranks = pd.DataFrame(
+        {
+            "Rank": rank_df["Rank"],
+            "Team": rank_df["team_name"],
+            "GP": rank_df["games_played"].astype(int),
+            "Adj. Net": rank_df["adj_net_eff"].map(lambda v: f"{v:+.2f}"),
+            "Adj. Off": rank_df["adj_off_eff"].map(lambda v: f"{v:.1f}"),
+            "Adj. Def": rank_df["adj_def_eff"].map(lambda v: f"{v:.1f}"),
+            "Elo": rank_df["elo"].map(lambda v: f"{v:.0f}"),
+            "Tempo": rank_df["roll_poss"].map(lambda v: f"{v:.1f}"),
+            "Adj. 2P%": rank_df["roll_two_pt_pct"].map(lambda v: f"{v:.1%}"),
+            "3P% (Reg)": rank_df["roll_three_pt_pct"].map(lambda v: f"{v:.1%}"),
+            "FT% (Reg)": rank_df["roll_ft_pct"].map(lambda v: f"{v:.1%}"),
+            "Adj. TOV%": rank_df["roll_tov_rate"].map(lambda v: f"{v:.1%}"),
+            "Adj. OREB%": rank_df["roll_oreb_rate"].map(lambda v: f"{v:.1%}"),
+        }
+    )
+    st.dataframe(display_ranks, use_container_width=True, hide_index=True)
+
+
+# === TAB 5: BACKTEST PERFORMANCE ===
+with tab_backtest:
+    st.subheader(f"Holdout Backtest Performance (Season {metrics['eval_season']})")
+
+    b1, b2, b3, b4 = st.columns(4)
+    with b1:
+        render_card(
+            "Straight-Up Accuracy",
+            f"{metrics['accuracy']:.2%}",
+            f"{metrics['test_games']:,} holdout games",
+        )
+    with b2:
+        render_card(
+            "Margin MAE / RMSE",
+            f"{metrics['mae']:.2f} / {metrics['rmse']:.2f}",
+            "Evaluated on uncapped raw margins",
+        )
+    with b3:
+        render_card(
+            "Log Loss / Brier",
+            f"{metrics['log_loss']:.4f} / {metrics['brier']:.4f}",
+            "Probability calibration",
+        )
+    with b4:
+        render_card(
+            "RidgeCV Alpha",
+            f"{metrics['best_alpha']:.1f}",
+            f"Live fit: {metrics['live_train_games']:,} games",
+        )
+
+    model_feature_cols = list(getattr(margin_model, "feature_names_in_", FEATURES))
+    if residual_bundle is not None and len(residual_bundle["model"].coef_) == len(model_feature_cols):
+        st.markdown(
+            f"#### Standardized Feature Weights (Base Margin + Market Residual RidgeCV, n={residual_bundle['n_samples']}, α={residual_bundle['alpha']:.0f})"
+        )
+        coef_df = pd.DataFrame(
+            {
+                "Feature": model_feature_cols,
+                "Base Spread Weight (Ridge)": margin_model.named_steps["ridge"].coef_,
+                "Market Residual Weight (Ridge)": residual_bundle["model"].coef_,
+                "Win Log-Odds Weight": win_model.named_steps["logreg"].coef_[0],
+            }
+        ).sort_values("Market Residual Weight (Ridge)", key=np.abs, ascending=False)
+    else:
+        st.markdown("#### Standardized Model Feature Weights")
+        st.caption(
+            f"Market-Residual RidgeCV weights will appear here automatically once 150 closing spreads "
+            f"are archived in `espn_closing_spreads.csv` (currently {archived_spread_count}/150)."
+        )
+        coef_df = pd.DataFrame(
+            {
+                "Feature": model_feature_cols,
+                "Spread Weight (Ridge)": margin_model.named_steps["ridge"].coef_,
+                "Win Log-Odds Weight": win_model.named_steps["logreg"].coef_[0],
+            }
+        ).sort_values("Spread Weight (Ridge)", key=np.abs, ascending=False)
+
+    st.dataframe(coef_df, use_container_width=True, hide_index=True)
