@@ -469,7 +469,9 @@ def build_pipeline_artifacts(
         metrics,
         latest_date,
     )
-    @st.cache_resource(ttl=CACHE_TTL, show_spinner=False)
+
+
+@st.cache_resource(ttl=CACHE_TTL, show_spinner=False)
 def build_out_of_sample_lookup(
     _games: pd.DataFrame,
     track_season: int,
