@@ -681,7 +681,7 @@ def build_comparison_table(h_row: pd.Series, a_row: pd.Series, game_date=None) -
                 f"{h_row['adj_net_eff']:+.1f}",
                 round(h_row["adj_off_eff"], 1),
                 round(h_row["adj_def_eff"], 1),
-                round(float(h_row["elo"]), 1),
+                round(float(h_row.get("elo", 1500.0)), 1),
                 f"{h_row['roll_two_pt_pct']:.1%}",
                 f"{h_row['roll_three_pt_pct']:.1%}",
                 f"{h_row['roll_three_pa_rate']:.1%}",
@@ -700,7 +700,7 @@ def build_comparison_table(h_row: pd.Series, a_row: pd.Series, game_date=None) -
                 f"{a_row['adj_net_eff']:+.1f}",
                 round(a_row["adj_off_eff"], 1),
                 round(a_row["adj_def_eff"], 1),
-                round(float(a_row["elo"]), 1),
+                round(float(a_row.get("elo", 1500.0)), 1),
                 f"{a_row['roll_two_pt_pct']:.1%}",
                 f"{a_row['roll_three_pt_pct']:.1%}",
                 f"{a_row['roll_three_pa_rate']:.1%}",
@@ -734,47 +734,4 @@ def render_card(title: str, value_html: str, subtext: str = ""):
             <div style="font-size: 1.35rem; font-weight: 700; line-height: 1.25; white-space: normal; word-break: break-word;">
                 {value_html}
             </div>
-            <div style="font-size: 0.8rem; opacity: 0.8; margin-top: 6px; line-height: 1.25; white-space: normal;">
-                {html.escape(subtext)}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Sidebar Controls & Model Initialization
-# ---------------------------------------------------------------------------
-st.title("NCAA Division I Basketball Predictor")
-
-initial_snapshot = _load_odds_snapshot()
-initial_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
-archived_spread_count = len(initial_archive)
-
-with st.sidebar:
-    st.header("Model Settings")
-    current_season = st.selectbox("Active Season", options=[2027, 2026], index=0)
-    use_market_prior = st.checkbox(
-        "Anchor projections to ESPN lines (Injury/News Proxy)",
-        value=True,
-        help="Uses Residual RidgeCV (once 150+ closing lines are archived) or a 75/25 market warmup blend so injury news priced into spreads is respected.",
-    )
-    ewm_span = st.slider("Rolling EWMA Span (games)", min_value=5, max_value=20, value=10)
-    prior_weight = st.slider(
-        "Preseason Prior Decay (games)",
-        min_value=0,
-        max_value=15,
-        value=4,
-        help="Games required for current-season opponent-adjusted efficiency to outweigh prior-season priors.",
-    )
-    min_games = st.slider("Min Games Filter (Training)", min_value=3, max_value=10, value=5)
-    include_live_season = st.checkbox(
-        "Include 2026–27 games in model weights",
-        value=False,
-        help="Keep unchecked in December so early-season small samples do not shift regression weights; enable in January.",
-    )
-
-    st.caption(f"Archived closing spreads: **{archived_spread_count:,}** (Residual Ridge activates at 150)")
-
-    if st.button("Refresh Latest Data & Lines", use_container_width=True):
+            <div style="font-size: 0.8
