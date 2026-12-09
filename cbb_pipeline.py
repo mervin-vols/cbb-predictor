@@ -13,9 +13,11 @@ FEATURES = [
     "adj_off_diff",
     "adj_def_diff",
     "adj_net_diff",
+    "expected_margin_raw",
     "two_pt_diff",
     "three_pt_diff",
     "three_pa_rate_diff",
+    "ft_pct_diff",
     "tov_diff",
     "oreb_diff",
     "ftr_diff",
@@ -39,7 +41,9 @@ TEAM_BOX_TAG = "espn_mens_college_basketball_team_boxscores"
 
 LEAGUE_AVG_EFF = 105.5
 LEAGUE_AVG_3PT = 0.340
+LEAGUE_AVG_FT = 0.715
 HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
+BLOWOUT_CAP = 22.0
 
 
 def _has_parquet_engine() -> bool:
@@ -137,6 +141,13 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
             vals = df[col].fillna("").astype(str).str.strip()
             out = out.where(out != "", vals)
     return out
+
+
+def _cap_blowout_margin(margin, cap: float = BLOWOUT_CAP):
+    """Apply smooth logarithmic diminishing returns beyond `cap` points."""
+    abs_m = np.abs(margin)
+    capped_abs = np.where(abs_m <= cap, abs_m, cap + np.log1p(abs_m - cap))
+    return np.sign(margin) * capped_abs
 
 
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
@@ -237,7 +248,7 @@ def _compute_season_opponent_adjusted_eff(
     season_df: pd.DataFrame,
     prior_off_map: dict[int, float],
     prior_def_map: dict[int, float],
-    prior_weight: float = 8.0,
+    prior_weight: float = 4.0,
     n_iters: int = 8,
 ) -> tuple[pd.DataFrame, dict[int, float], dict[int, float]]:
     """
@@ -333,11 +344,12 @@ def _compute_season_opponent_adjusted_eff(
     end_off_map = {int(teams[i]): float(final_off[i]) for i in range(n_teams)}
     end_def_map = {int(teams[i]): float(final_def[i]) for i in range(n_teams)}
 
+    # Lower offseason prior carryover (30%) for transfer-portal roster turnover
     next_prior_off = {
-        tid: 0.60 * val + 0.40 * league_eff for tid, val in end_off_map.items()
+        tid: 0.30 * val + 0.70 * league_eff for tid, val in end_off_map.items()
     }
     next_prior_def = {
-        tid: 0.60 * val + 0.40 * league_eff for tid, val in end_def_map.items()
+        tid: 0.30 * val + 0.70 * league_eff for tid, val in end_def_map.items()
     }
 
     s_df["cur_adj_off"] = s_df["team_id"].map(end_off_map)
@@ -350,11 +362,11 @@ def _compute_season_opponent_adjusted_eff(
 def engineer_team_rolling_features(
     raw: pd.DataFrame,
     ewm_span: int = 10,
-    prior_weight: float = 8.0,
+    prior_weight: float = 4.0,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Clean raw team box scores, filter non-D1 matchups, compute leak-free pre-game
-    opponent-adjusted efficiency with decaying preseason priors, split 2PT/3PT
+    opponent-adjusted efficiency with decaying preseason priors, split 2PT/3PT/FT
     Four Factors (offensive + defensive allowed), and rest differentials.
     """
     df = raw.copy()
@@ -392,6 +404,7 @@ def engineer_team_rolling_features(
     df["fga"] = _pick_col(df, ["field_goals_attempted"])
     df["tpm"] = _pick_col(df, ["three_point_field_goals_made"])
     df["tpa"] = _pick_col(df, ["three_point_field_goals_attempted"])
+    df["ftm"] = _pick_col(df, ["free_throws_made"])
     df["fta"] = _pick_col(df, ["free_throws_attempted"])
     df["oreb"] = _pick_col(df, ["offensive_rebounds"])
     df["dreb"] = _pick_col(df, ["defensive_rebounds"])
@@ -443,6 +456,7 @@ def engineer_team_rolling_features(
     df["two_pt_pct"] = two_m / two_a
     df["three_pt_pct"] = df["tpm"] / df["tpa"].clip(lower=1.0)
     df["three_pa_rate"] = df["tpa"] / df["fga"].clip(lower=1.0)
+    df["ft_pct"] = np.where(df["fta"] > 0, df["ftm"] / df["fta"], np.nan)
     df["efg_pct"] = (df["fgm"] + 0.5 * df["tpm"]) / df["fga"].clip(lower=1.0)
     df["tov_rate"] = df["tov"] / df["poss"]
     df["oreb_rate"] = df["oreb"] / (df["oreb"] + df["opp_dreb"]).clip(lower=1.0)
@@ -470,6 +484,7 @@ def engineer_team_rolling_features(
         "two_pt_pct",
         "three_pt_pct",
         "three_pa_rate",
+        "ft_pct",
         "efg_pct",
         "tov_rate",
         "oreb_rate",
@@ -499,6 +514,9 @@ def engineer_team_rolling_features(
     df["roll_reg_opp_three_pt_pct"] = (
         gp_pre * df["roll_opp_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
     ) / (gp_pre + 12.0)
+    df["roll_reg_ft_pct"] = (
+        gp_pre * df["roll_ft_pct"].fillna(LEAGUE_AVG_FT) + 10.0 * LEAGUE_AVG_FT
+    ) / (gp_pre + 10.0)
 
     gp_cur = gp_pre + 1.0
     df["cur_reg_three_pt_pct"] = (
@@ -507,6 +525,9 @@ def engineer_team_rolling_features(
     df["cur_reg_opp_three_pt_pct"] = (
         gp_cur * df["cur_opp_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
     ) / (gp_cur + 12.0)
+    df["cur_reg_ft_pct"] = (
+        gp_cur * df["cur_ft_pct"].fillna(LEAGUE_AVG_FT) + 10.0 * LEAGUE_AVG_FT
+    ) / (gp_cur + 10.0)
 
     season_frames: list[pd.DataFrame] = []
     prior_off_map: dict[int, float] = {}
@@ -547,6 +568,7 @@ def engineer_team_rolling_features(
             "roll_two_pt_pct": latest_rows["cur_two_pt_pct"],
             "roll_three_pt_pct": latest_rows["cur_reg_three_pt_pct"],
             "roll_three_pa_rate": latest_rows["cur_three_pa_rate"],
+            "roll_ft_pct": latest_rows["cur_reg_ft_pct"],
             "roll_efg_pct": latest_rows["cur_efg_pct"],
             "roll_tov_rate": latest_rows["cur_tov_rate"],
             "roll_oreb_rate": latest_rows["cur_oreb_rate"],
@@ -572,7 +594,8 @@ def build_matchups_with_elo(
 ) -> tuple[pd.DataFrame, dict[int, float]]:
     """
     Construct game-level matchup rows with chronological Margin-of-Victory Elo
-    (carrying over 70% between seasons) and all pre-game differential features.
+    (carrying over 35% between seasons for transfer-portal turnover) and all
+    pre-game differential features.
     """
     home_df = rolled[rolled["is_home"]].copy()
     away_df = rolled[~rolled["is_home"]].copy()
@@ -599,8 +622,9 @@ def build_matchups_with_elo(
     for idx, row in games.iterrows():
         s = int(row["season"])
         if prev_season is not None and s != prev_season:
+            # Lower offseason Elo carryover (35%) for transfer-portal roster turnover
             elo_map = {
-                tid: 0.70 * rating + 0.30 * base_elo for tid, rating in elo_map.items()
+                tid: 0.35 * rating + 0.65 * base_elo for tid, rating in elo_map.items()
             }
         prev_season = s
 
@@ -616,10 +640,11 @@ def build_matchups_with_elo(
         elo_diff_adj = (h_elo + hca) - a_elo
         exp_home = 1.0 / (1.0 + 10.0 ** (-elo_diff_adj / 400.0))
 
-        margin = float(row["pts_home"] - row["pts_away"])
-        actual_home = 1.0 if margin > 0 else (0.5 if margin == 0 else 0.0)
+        raw_margin = float(row["pts_home"] - row["pts_away"])
+        capped_margin = float(_cap_blowout_margin(raw_margin, cap=BLOWOUT_CAP))
+        actual_home = 1.0 if raw_margin > 0 else (0.5 if raw_margin == 0 else 0.0)
 
-        mov_mult = ((abs(margin) + 3.0) ** 0.8) / (7.5 + 0.006 * abs(elo_diff_adj))
+        mov_mult = ((abs(capped_margin) + 3.0) ** 0.8) / (7.5 + 0.006 * abs(elo_diff_adj))
         delta = k_factor * mov_mult * (actual_home - exp_home)
 
         elo_map[hid] = h_elo + delta
@@ -633,6 +658,9 @@ def build_matchups_with_elo(
     games["adj_def_diff"] = games["pre_adj_def_home"] - games["pre_adj_def_away"]
     games["adj_net_diff"] = games["pre_adj_net_home"] - games["pre_adj_net_away"]
 
+    games["pace_avg"] = 0.5 * (games["roll_poss_home"] + games["roll_poss_away"])
+    games["expected_margin_raw"] = games["adj_net_diff"] * (games["pace_avg"] / 68.0)
+
     games["two_pt_diff"] = games["roll_two_pt_pct_home"] - games["roll_two_pt_pct_away"]
     games["three_pt_diff"] = (
         games["roll_reg_three_pt_pct_home"] - games["roll_reg_three_pt_pct_away"]
@@ -640,6 +668,7 @@ def build_matchups_with_elo(
     games["three_pa_rate_diff"] = (
         games["roll_three_pa_rate_home"] - games["roll_three_pa_rate_away"]
     )
+    games["ft_pct_diff"] = games["roll_reg_ft_pct_home"] - games["roll_reg_ft_pct_away"]
     games["tov_diff"] = games["roll_tov_rate_home"] - games["roll_tov_rate_away"]
     games["oreb_diff"] = games["roll_oreb_rate_home"] - games["roll_oreb_rate_away"]
     games["ftr_diff"] = games["roll_ft_rate_home"] - games["roll_ft_rate_away"]
@@ -656,15 +685,15 @@ def build_matchups_with_elo(
     )
     games["opp_ftr_diff"] = games["roll_opp_ft_rate_home"] - games["roll_opp_ft_rate_away"]
 
-    games["pace_avg"] = 0.5 * (games["roll_poss_home"] + games["roll_poss_away"])
     games["is_home_court"] = (~games["neutral_site"]).astype(float)
     games["rest_diff"] = games["days_rest_home"] - games["days_rest_away"]
     games["b2b_diff"] = games["is_b2b_home"] - games["is_b2b_away"]
 
     games["team_score_home"] = games["pts_home"]
     games["team_score_away"] = games["pts_away"]
-    games["point_margin"] = games["pts_home"] - games["pts_away"]
-    games["home_win"] = (games["point_margin"] > 0).astype(int)
+    games["raw_point_margin"] = games["pts_home"] - games["pts_away"]
+    games["point_margin"] = _cap_blowout_margin(games["raw_point_margin"], cap=BLOWOUT_CAP)
+    games["home_win"] = (games["raw_point_margin"] > 0).astype(int)
 
     return games, elo_map
 
@@ -694,14 +723,19 @@ def build_feature_row(
     h_b2b = 1.0 if h_rest == 1.0 else 0.0
     a_b2b = 1.0 if a_rest == 1.0 else 0.0
 
+    adj_net_diff = float(h_row["adj_net_eff"]) - float(a_row["adj_net_eff"])
+    pace_avg = 0.5 * (float(h_row["roll_poss"]) + float(a_row["roll_poss"]))
+
     return {
         "elo_diff": float(h_row["elo"]) - float(a_row["elo"]),
         "adj_off_diff": float(h_row["adj_off_eff"]) - float(a_row["adj_off_eff"]),
         "adj_def_diff": float(h_row["adj_def_eff"]) - float(a_row["adj_def_eff"]),
-        "adj_net_diff": float(h_row["adj_net_eff"]) - float(a_row["adj_net_eff"]),
+        "adj_net_diff": adj_net_diff,
+        "expected_margin_raw": adj_net_diff * (pace_avg / 68.0),
         "two_pt_diff": float(h_row["roll_two_pt_pct"]) - float(a_row["roll_two_pt_pct"]),
         "three_pt_diff": float(h_row["roll_three_pt_pct"]) - float(a_row["roll_three_pt_pct"]),
         "three_pa_rate_diff": float(h_row["roll_three_pa_rate"]) - float(a_row["roll_three_pa_rate"]),
+        "ft_pct_diff": float(h_row.get("roll_ft_pct", LEAGUE_AVG_FT)) - float(a_row.get("roll_ft_pct", LEAGUE_AVG_FT)),
         "tov_diff": float(h_row["roll_tov_rate"]) - float(a_row["roll_tov_rate"]),
         "oreb_diff": float(h_row["roll_oreb_rate"]) - float(a_row["roll_oreb_rate"]),
         "ftr_diff": float(h_row["roll_ft_rate"]) - float(a_row["roll_ft_rate"]),
@@ -710,7 +744,7 @@ def build_feature_row(
         "opp_tov_diff": float(h_row["roll_opp_tov_rate"]) - float(a_row["roll_opp_tov_rate"]),
         "opp_oreb_diff": float(h_row["roll_opp_oreb_rate"]) - float(a_row["roll_opp_oreb_rate"]),
         "opp_ftr_diff": float(h_row["roll_opp_ft_rate"]) - float(a_row["roll_opp_ft_rate"]),
-        "pace_avg": 0.5 * (float(h_row["roll_poss"]) + float(a_row["roll_poss"])),
+        "pace_avg": pace_avg,
         "is_home_court": 0.0 if neutral_site else 1.0,
         "rest_diff": h_rest - a_rest,
         "b2b_diff": h_b2b - a_b2b,
