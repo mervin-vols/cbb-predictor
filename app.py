@@ -656,7 +656,7 @@ with st.sidebar:
         "Preseason Prior Decay (games)",
         min_value=0,
         max_value=15,
-        value=8,
+        value=4,
         help="Games required for current-season opponent-adjusted efficiency to outweigh prior-season priors.",
     )
     min_games = st.slider("Min Games Filter (Training)", min_value=3, max_value=10, value=5)
