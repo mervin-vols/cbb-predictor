@@ -1,11 +1,14 @@
 import importlib.util
 import io
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
+from sklearn.linear_model import RidgeCV
+from sklearn.preprocessing import StandardScaler
 from urllib3.util.retry import Retry
 
 FEATURES = [
@@ -44,6 +47,7 @@ LEAGUE_AVG_3PT = 0.340
 LEAGUE_AVG_FT = 0.715
 HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
 BLOWOUT_CAP = 22.0
+RESIDUAL_CAP = 18.0
 
 
 def _has_parquet_engine() -> bool:
@@ -749,3 +753,152 @@ def build_feature_row(
         "rest_diff": h_rest - a_rest,
         "b2b_diff": h_b2b - a_b2b,
     }
+
+
+def load_closing_spreads_archive(
+    archive_path: str | Path = "espn_closing_spreads.csv",
+) -> pd.DataFrame:
+    """Load persisted closing spreads from CSV."""
+    path = Path(archive_path)
+    if not path.exists():
+        return pd.DataFrame(columns=["game_id", "home_point", "provider", "updated_at"])
+    try:
+        df = pd.read_csv(path, dtype={"game_id": str})
+        if "game_id" in df.columns:
+            df["game_id"] = df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+        return df
+    except Exception:
+        return pd.DataFrame(columns=["game_id", "home_point", "provider", "updated_at"])
+
+
+def archive_closing_spreads(
+    snapshot: dict[str, dict],
+    archive_path: str | Path = "espn_closing_spreads.csv",
+) -> pd.DataFrame:
+    """
+    Persist pre-tip ESPN closing spreads keyed by `game_id` so finished games
+    retain their closing lines even after ESPN clears `pickcenter` post-game.
+    """
+    path = Path(archive_path)
+    existing = load_closing_spreads_archive(path)
+
+    rows = []
+    now_iso = pd.Timestamp.utcnow().isoformat()
+    for event_id, info in snapshot.items():
+        hp = info.get("home_point")
+        if hp is None:
+            continue
+        try:
+            hp_val = float(hp)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(hp_val):
+            continue
+        clean_id = str(event_id).replace(".0", "").strip()
+        rows.append(
+            {
+                "game_id": clean_id,
+                "home_point": hp_val,
+                "provider": str(info.get("provider", "ESPN")),
+                "updated_at": now_iso,
+            }
+        )
+
+    if rows:
+        new_df = pd.DataFrame(rows)
+        combined = pd.concat([existing, new_df], ignore_index=True)
+        combined["game_id"] = combined["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+        combined = combined.drop_duplicates(subset=["game_id"], keep="last")
+        try:
+            combined.to_csv(path, index=False)
+        except Exception:
+            pass
+        return combined
+
+    return existing
+
+
+def train_residual_model(
+    matchups_df: pd.DataFrame,
+    spreads_df: pd.DataFrame,
+    feature_cols: list[str] = FEATURES,
+    min_samples: int = 150,
+) -> dict | None:
+    """
+    Train a heavily regularized RidgeCV model on `ats_residual = actual_margin - vegas_margin`.
+    Returns None if fewer than `min_samples` spread-matched games are available yet.
+    """
+    if spreads_df is None or spreads_df.empty or "home_point" not in spreads_df.columns:
+        return None
+
+    m_df = matchups_df.copy()
+    m_df["game_id"] = m_df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+    margin_col = "raw_point_margin" if "raw_point_margin" in m_df.columns else "point_margin"
+
+    s_df = spreads_df[["game_id", "home_point"]].dropna().copy()
+    s_df["game_id"] = s_df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
+    s_df["home_point"] = pd.to_numeric(s_df["home_point"], errors="coerce")
+    s_df = s_df.dropna(subset=["home_point"]).drop_duplicates(subset=["game_id"], keep="last")
+
+    merged = m_df.merge(s_df, on="game_id", how="inner")
+    merged = merged.dropna(subset=feature_cols + [margin_col, "home_point"]).copy()
+
+    if len(merged) < min_samples:
+        return None
+
+    # home_point < 0 means home is favored -> vegas_home_margin > 0
+    merged["vegas_home_margin"] = -merged["home_point"]
+    raw_residual = merged[margin_col] - merged["vegas_home_margin"]
+    y_resid = _cap_blowout_margin(raw_residual.to_numpy(dtype=float), cap=RESIDUAL_CAP)
+
+    X = merged[feature_cols].to_numpy(dtype=float)
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    # Stronger alpha grid than raw margin training to avoid overfitting market noise
+    ridge_resid = RidgeCV(alphas=np.logspace(1.5, 4.5, 40), scoring="neg_mean_squared_error")
+    ridge_resid.fit(X_scaled, y_resid)
+
+    return {
+        "scaler": scaler,
+        "model": ridge_resid,
+        "alpha": float(ridge_resid.alpha_),
+        "n_samples": int(len(merged)),
+        "feature_cols": list(feature_cols),
+    }
+
+
+def predict_with_market_prior(
+    feat_dict: dict[str, float],
+    raw_margin_pred: float,
+    home_point: float | None,
+    residual_bundle: dict | None,
+    full_trust_samples: int = 500,
+) -> tuple[float, str]:
+    """
+    Combine the box-score model with the closing ESPN spread:
+    - If no spread is posted yet: falls back to `raw_margin_pred`.
+    - If spread exists but <150 historical spread games exist: uses a conservative
+      75% market / 25% box-score prior blend so injury news isn't ignored.
+    - Once residual RidgeCV is trained: predicts `vegas_home_margin + w * resid_pred`,
+      ramping weight `w` linearly to 1.0 at `full_trust_samples` games.
+    """
+    if home_point is None or not np.isfinite(float(home_point)):
+        return float(raw_margin_pred), "Box-Score Only"
+
+    vegas_home_margin = -float(home_point)
+
+    if residual_bundle is None:
+        blended = 0.75 * vegas_home_margin + 0.25 * float(raw_margin_pred)
+        return float(blended), "Market Warmup (75/25)"
+
+    cols = residual_bundle["feature_cols"]
+    x_vec = np.array([[float(feat_dict.get(c, 0.0)) for c in cols]], dtype=float)
+    x_scaled = residual_bundle["scaler"].transform(x_vec)
+    resid_pred = float(residual_bundle["model"].predict(x_scaled)[0])
+
+    n = residual_bundle["n_samples"]
+    trust_w = float(np.clip(n / float(full_trust_samples), 0.35, 1.0))
+
+    final_margin = vegas_home_margin + trust_w * resid_pred
+    return float(final_margin), f"Residual Ridge (n={n})"
