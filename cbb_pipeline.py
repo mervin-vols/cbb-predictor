@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -51,6 +52,22 @@ LEAGUE_AVG_FF = np.array([0.500, 0.180, 0.285, 0.320], dtype=float)  # 2P%, TOV%
 HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
 BLOWOUT_CAP = 22.0
 RESIDUAL_CAP = 18.0
+
+
+def _ensure_writable_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Return a de-fragmented copy of `df` whose column buffers are guaranteed writeable.
+    Prevents `ValueError: assignment destination is read-only` under pandas Copy-on-Write,
+    PyArrow-backed dtypes, and `@st.cache_data` unpickled DataFrames.
+    """
+    idx = df.index.copy()
+    cols_dict = {}
+    for col in df.columns:
+        s = df[col]
+        if isinstance(s.dtype, pd.ArrowDtype) or str(s.dtype).endswith("[pyarrow]"):
+            s = pd.Series(s.tolist(), index=idx, name=col)
+        cols_dict[col] = np.array(s.to_numpy(), copy=True)
+    return pd.DataFrame(cols_dict, index=idx)
 
 
 def _has_parquet_engine() -> bool:
@@ -119,19 +136,27 @@ def _fetch_release_asset_map(session: requests.Session, repo: str, tag: str) -> 
     return {}
 
 
-def _to_bool_series(s: pd.Series) -> pd.Series:
-    """Safely convert boolean or string ('TRUE'/'FALSE'/'1'/'0') columns to bool."""
+def _to_bool_series(s: pd.Series) -> np.ndarray:
+    """Safely convert boolean or string ('TRUE'/'FALSE'/'1'/'0') columns to a writeable bool array."""
     if pd.api.types.is_bool_dtype(s):
-        return s.fillna(False)
-    return s.fillna(False).astype(str).str.strip().str.lower().isin({"true", "1", "t", "yes"})
+        return s.fillna(False).to_numpy(dtype=bool, copy=True)
+    return (
+        s.fillna(False)
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .isin({"true", "1", "t", "yes"})
+        .to_numpy(dtype=bool, copy=True)
+    )
 
 
 def _pick_col(df: pd.DataFrame, candidates: list[str], default: float = 0.0) -> pd.Series:
     """Return the first matching numeric column from `candidates`, or a default series."""
     for col in candidates:
         if col in df.columns:
-            return pd.to_numeric(df[col], errors="coerce").fillna(default)
-    return pd.Series(default, index=df.index, dtype=float)
+            vals = pd.to_numeric(df[col], errors="coerce").fillna(default).to_numpy(dtype=float, copy=True)
+            return pd.Series(vals, index=df.index, dtype=float)
+    return pd.Series(np.full(len(df), default, dtype=float), index=df.index, dtype=float)
 
 
 def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
@@ -153,8 +178,24 @@ def _resolve_team_names(df: pd.DataFrame) -> pd.Series:
 def _cap_blowout_margin(margin, cap: float = BLOWOUT_CAP):
     """Apply smooth logarithmic diminishing returns beyond `cap` points."""
     abs_m = np.abs(margin)
-    capped_abs = np.where(abs_m <= cap, abs_m, cap + np.log1p(abs_m - cap))
+    excess = np.maximum(0.0, abs_m - cap)
+    capped_abs = np.where(abs_m <= cap, abs_m, cap + np.log1p(excess))
     return np.sign(margin) * capped_abs
+
+
+def compute_days_rest(last_game_date, game_date=None) -> float:
+    """Compute bounded days of rest [1.0, 7.0] between `last_game_date` and `game_date`."""
+    if last_game_date is None or pd.isna(last_game_date) or game_date is None or pd.isna(game_date):
+        return 4.0
+    try:
+        d_cur = pd.Timestamp(game_date).normalize()
+        d_prev = pd.Timestamp(last_game_date).normalize()
+        diff_days = (d_cur - d_prev).days
+        if diff_days < 1:
+            return 4.0
+        return float(np.clip(diff_days, 1.0, 7.0))
+    except Exception:
+        return 4.0
 
 
 def compute_sample_weights(df: pd.DataFrame, recency_decay: float = 0.85) -> np.ndarray:
@@ -165,13 +206,13 @@ def compute_sample_weights(df: pd.DataFrame, recency_decay: float = 0.85) -> np.
     if df.empty:
         return np.array([], dtype=float)
 
-    seasons = pd.to_numeric(df["season"], errors="coerce").fillna(2025.0).to_numpy(dtype=float)
+    seasons = pd.to_numeric(df["season"], errors="coerce").fillna(2025.0).to_numpy(dtype=float, copy=True)
     max_season = float(np.max(seasons))
     recency_w = recency_decay ** np.maximum(0.0, max_season - seasons)
 
     if "games_played_home" in df.columns and "games_played_away" in df.columns:
-        gp_h = pd.to_numeric(df["games_played_home"], errors="coerce").fillna(10.0).to_numpy(dtype=float)
-        gp_a = pd.to_numeric(df["games_played_away"], errors="coerce").fillna(10.0).to_numpy(dtype=float)
+        gp_h = pd.to_numeric(df["games_played_home"], errors="coerce").fillna(10.0).to_numpy(dtype=float, copy=True)
+        gp_a = pd.to_numeric(df["games_played_away"], errors="coerce").fillna(10.0).to_numpy(dtype=float, copy=True)
         stability_w = np.clip(np.minimum(gp_h, gp_a) / 15.0, 0.25, 1.0)
     else:
         stability_w = np.ones(len(df), dtype=float)
@@ -244,6 +285,7 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
                 df = None
 
         if df is not None and not df.empty:
+            df = _ensure_writable_df(df)
             df["season"] = int(season)
             frames.append(df)
         else:
@@ -253,7 +295,7 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
         detail = " | ".join(errors) if errors else "Unknown network error"
         raise RuntimeError(f"No SportsDataverse season files could be downloaded: {detail}")
 
-    return pd.concat(frames, ignore_index=True)
+    return _ensure_writable_df(pd.concat(frames, ignore_index=True))
 
 
 def _identify_d1_teams(df: pd.DataFrame) -> dict[int, set[int]]:
@@ -295,7 +337,9 @@ def _compute_season_opponent_adjusted_eff(
     and defensive efficiency AND opponent-adjusted Four Factors (2P%, TOV%, OREB%, FTR)
     blended with decaying transfer-adjusted preseason priors.
     """
-    s_df = season_df.sort_values(["game_date", "game_id", "team_id"]).reset_index(drop=True)
+    s_df = _ensure_writable_df(
+        season_df.sort_values(["game_date", "game_id", "team_id"]).reset_index(drop=True)
+    )
     league_eff = float(s_df["raw_off_eff"].mean()) if len(s_df) > 0 else LEAGUE_AVG_EFF
     if not np.isfinite(league_eff) or league_eff <= 50.0:
         league_eff = LEAGUE_AVG_EFF
@@ -303,8 +347,8 @@ def _compute_season_opponent_adjusted_eff(
     off_ff_cols = ["two_pt_pct", "tov_rate", "oreb_rate", "ft_rate"]
     def_ff_cols = ["opp_two_pt_pct", "opp_tov_rate", "opp_oreb_rate", "opp_ft_rate"]
 
-    raw_off_ff = s_df[off_ff_cols].to_numpy(dtype=float)
-    raw_def_ff = s_df[def_ff_cols].to_numpy(dtype=float)
+    raw_off_ff = s_df[off_ff_cols].to_numpy(dtype=float, copy=True)
+    raw_def_ff = s_df[def_ff_cols].to_numpy(dtype=float, copy=True)
     league_ff = np.nanmean(raw_off_ff, axis=0) if len(s_df) > 0 else LEAGUE_AVG_FF.copy()
     league_ff = np.where(np.isfinite(league_ff) & (league_ff > 0.01), league_ff, LEAGUE_AVG_FF)
     for k in range(4):
@@ -330,16 +374,16 @@ def _compute_season_opponent_adjusted_eff(
         [prior_def_ff_map.get(int(tid), league_ff) for tid in teams], dtype=float
     )
 
-    t_idx = s_df["team_id"].map(team_to_idx).to_numpy(dtype=np.int64)
-    o_idx = s_df["opponent_team_id"].map(team_to_idx).to_numpy(dtype=np.int64)
+    t_idx = s_df["team_id"].map(team_to_idx).to_numpy(dtype=np.int64, copy=True)
+    o_idx = s_df["opponent_team_id"].map(team_to_idx).to_numpy(dtype=np.int64, copy=True)
 
     hca_signed = np.where(
-        s_df["neutral_site"].to_numpy(dtype=bool),
+        s_df["neutral_site"].to_numpy(dtype=bool, copy=True),
         0.0,
-        np.where(s_df["is_home"].to_numpy(dtype=bool), HCA_EFF_HALF, -HCA_EFF_HALF),
+        np.where(s_df["is_home"].to_numpy(dtype=bool, copy=True), HCA_EFF_HALF, -HCA_EFF_HALF),
     )
-    raw_off_neutral = s_df["raw_off_eff"].to_numpy(dtype=float) - hca_signed
-    raw_def_neutral = s_df["raw_def_eff"].to_numpy(dtype=float) + hca_signed
+    raw_off_neutral = s_df["raw_off_eff"].to_numpy(dtype=float, copy=True) - hca_signed
+    raw_def_neutral = s_df["raw_def_eff"].to_numpy(dtype=float, copy=True) + hca_signed
 
     pre_adj_off = np.zeros(len(s_df), dtype=float)
     pre_adj_def = np.zeros(len(s_df), dtype=float)
@@ -347,7 +391,7 @@ def _compute_season_opponent_adjusted_eff(
     pre_adj_def_ff = np.zeros((len(s_df), 4), dtype=float)
 
     ff_prior_w = max(float(prior_weight), 2.5)
-    dates = s_df["game_date"].to_numpy()
+    dates = s_df["game_date"].to_numpy(copy=True)
     _, start_indices = np.unique(dates, return_index=True)
 
     for d_idx, start_pos in enumerate(start_indices):
@@ -406,15 +450,6 @@ def _compute_season_opponent_adjusted_eff(
         pre_adj_off_ff[start_pos:end_pos] = adj_off_ff[today_teams]
         pre_adj_def_ff[start_pos:end_pos] = adj_def_ff[today_teams]
 
-    s_df["pre_adj_off"] = pre_adj_off
-    s_df["pre_adj_def"] = pre_adj_def
-    s_df["pre_adj_net"] = pre_adj_off - pre_adj_def
-
-    for k, col in enumerate(off_ff_cols):
-        s_df[f"pre_adj_{col}"] = pre_adj_off_ff[:, k]
-    for k, col in enumerate(def_ff_cols):
-        s_df[f"pre_adj_{col}"] = pre_adj_def_ff[:, k]
-
     gp_all = np.bincount(t_idx, minlength=n_teams).astype(float)
     final_off = prior_off.copy()
     final_def = prior_def.copy()
@@ -468,15 +503,29 @@ def _compute_season_opponent_adjusted_eff(
         tid: 0.30 * val + 0.70 * league_ff for tid, val in end_def_ff_map.items()
     }
 
-    s_df["cur_adj_off"] = s_df["team_id"].map(end_off_map)
-    s_df["cur_adj_def"] = s_df["team_id"].map(end_def_map)
-    s_df["cur_adj_net"] = s_df["cur_adj_off"] - s_df["cur_adj_def"]
+    cur_adj_off = s_df["team_id"].map(end_off_map).to_numpy(dtype=float, copy=True)
+    cur_adj_def = s_df["team_id"].map(end_def_map).to_numpy(dtype=float, copy=True)
 
+    new_cols: dict[str, np.ndarray] = {
+        "pre_adj_off": pre_adj_off,
+        "pre_adj_def": pre_adj_def,
+        "pre_adj_net": pre_adj_off - pre_adj_def,
+        "cur_adj_off": cur_adj_off,
+        "cur_adj_def": cur_adj_def,
+        "cur_adj_net": cur_adj_off - cur_adj_def,
+    }
     for k, col in enumerate(off_ff_cols):
-        s_df[f"cur_adj_{col}"] = s_df["team_id"].map(lambda tid, idx=k: float(end_off_ff_map[int(tid)][idx]))
+        new_cols[f"pre_adj_{col}"] = pre_adj_off_ff[:, k]
+        new_cols[f"cur_adj_{col}"] = s_df["team_id"].map(
+            lambda tid, idx=k: float(end_off_ff_map[int(tid)][idx])
+        ).to_numpy(dtype=float, copy=True)
     for k, col in enumerate(def_ff_cols):
-        s_df[f"cur_adj_{col}"] = s_df["team_id"].map(lambda tid, idx=k: float(end_def_ff_map[int(tid)][idx]))
+        new_cols[f"pre_adj_{col}"] = pre_adj_def_ff[:, k]
+        new_cols[f"cur_adj_{col}"] = s_df["team_id"].map(
+            lambda tid, idx=k: float(end_def_ff_map[int(tid)][idx])
+        ).to_numpy(dtype=float, copy=True)
 
+    s_df = pd.concat([s_df, pd.DataFrame(new_cols, index=s_df.index)], axis=1)
     return s_df, next_prior_off, next_prior_def, next_prior_off_ff, next_prior_def_ff
 
 
@@ -490,7 +539,7 @@ def engineer_team_rolling_features(
     compute leak-free pre-game opponent-adjusted efficiency and Four Factors with
     decaying preseason priors, empirical-Bayes 3PT/FT shooting, and rest differentials.
     """
-    df = raw.copy()
+    df = _ensure_writable_df(raw)
     df["game_id"] = df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
     df["game_date"] = pd.to_datetime(df["game_date"], errors="coerce").dt.normalize()
     df["team_id"] = pd.to_numeric(df["team_id"], errors="coerce")
@@ -515,13 +564,13 @@ def engineer_team_rolling_features(
     df = df[game_counts == 2].copy()
 
     home_away = df.get("team_home_away", pd.Series("away", index=df.index)).astype(str).str.lower()
-    df["is_home"] = home_away == "home"
+    df["is_home"] = (home_away == "home").to_numpy(dtype=bool, copy=True)
     df["neutral_site"] = (
         _to_bool_series(df["neutral_site"]) if "neutral_site" in df.columns else False
     )
 
     # Detect overtime games to scale tempo back to 40 regulation minutes
-    ot_periods = pd.Series(0.0, index=df.index, dtype=float)
+    ot_periods = pd.Series(np.zeros(len(df), dtype=float), index=df.index, dtype=float)
     detected_ot_col = False
     for p_col in ["periods", "period", "num_periods"]:
         if p_col in df.columns:
@@ -538,7 +587,7 @@ def engineer_team_rolling_features(
                     ot_periods = np.round((m_vals.fillna(200.0) - 200.0) / 25.0).clip(lower=0.0)
                     break
 
-    df["is_ot"] = ot_periods > 0.0
+    df["is_ot"] = (ot_periods > 0.0).to_numpy(dtype=bool, copy=True)
     df["game_minutes"] = 40.0 + 5.0 * ot_periods
 
     df["pts"] = _pick_col(df, ["team_score", "points"])
@@ -644,35 +693,45 @@ def engineer_team_rolling_features(
     ]
 
     grouped = df.groupby(["season", "team_id"], group_keys=False)
+    rolling_dict = {}
     for col in stat_cols:
-        df[f"roll_{col}"] = grouped[col].transform(
+        rolling_dict[f"roll_{col}"] = grouped[col].transform(
             lambda s: s.shift(1).ewm(span=ewm_span, min_periods=1).mean()
         )
-        df[f"cur_{col}"] = grouped[col].transform(
+        rolling_dict[f"cur_{col}"] = grouped[col].transform(
             lambda s: s.ewm(span=ewm_span, min_periods=1).mean()
         )
+    df = pd.concat([df, pd.DataFrame(rolling_dict, index=df.index)], axis=1)
 
     gp_pre = df["games_played"].astype(float)
-    df["roll_reg_three_pt_pct"] = (
-        gp_pre * df["roll_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
-    ) / (gp_pre + 12.0)
-    df["roll_reg_opp_three_pt_pct"] = (
-        gp_pre * df["roll_opp_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
-    ) / (gp_pre + 12.0)
-    df["roll_reg_ft_pct"] = (
-        gp_pre * df["roll_ft_pct"].fillna(LEAGUE_AVG_FT) + 10.0 * LEAGUE_AVG_FT
-    ) / (gp_pre + 10.0)
-
     gp_cur = gp_pre + 1.0
-    df["cur_reg_three_pt_pct"] = (
-        gp_cur * df["cur_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
-    ) / (gp_cur + 12.0)
-    df["cur_reg_opp_three_pt_pct"] = (
-        gp_cur * df["cur_opp_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
-    ) / (gp_cur + 12.0)
-    df["cur_reg_ft_pct"] = (
-        gp_cur * df["cur_ft_pct"].fillna(LEAGUE_AVG_FT) + 10.0 * LEAGUE_AVG_FT
-    ) / (gp_cur + 10.0)
+    reg_dict = {
+        "roll_reg_three_pt_pct": (
+            gp_pre * df["roll_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
+        )
+        / (gp_pre + 12.0),
+        "roll_reg_opp_three_pt_pct": (
+            gp_pre * df["roll_opp_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
+        )
+        / (gp_pre + 12.0),
+        "roll_reg_ft_pct": (
+            gp_pre * df["roll_ft_pct"].fillna(LEAGUE_AVG_FT) + 10.0 * LEAGUE_AVG_FT
+        )
+        / (gp_pre + 10.0),
+        "cur_reg_three_pt_pct": (
+            gp_cur * df["cur_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
+        )
+        / (gp_cur + 12.0),
+        "cur_reg_opp_three_pt_pct": (
+            gp_cur * df["cur_opp_three_pt_pct"].fillna(LEAGUE_AVG_3PT) + 12.0 * LEAGUE_AVG_3PT
+        )
+        / (gp_cur + 12.0),
+        "cur_reg_ft_pct": (
+            gp_cur * df["cur_ft_pct"].fillna(LEAGUE_AVG_FT) + 10.0 * LEAGUE_AVG_FT
+        )
+        / (gp_cur + 10.0),
+    }
+    df = pd.concat([df, pd.DataFrame(reg_dict, index=df.index)], axis=1)
 
     season_frames: list[pd.DataFrame] = []
     prior_off_map: dict[int, float] = {}
@@ -699,7 +758,7 @@ def engineer_team_rolling_features(
         )
         season_frames.append(s_adj)
 
-    rolled = pd.concat(season_frames, ignore_index=True)
+    rolled = _ensure_writable_df(pd.concat(season_frames, ignore_index=True))
     rolled = rolled.sort_values(["season", "game_date", "game_id", "team_id"]).reset_index(drop=True)
 
     latest_rows = (
@@ -708,34 +767,36 @@ def engineer_team_rolling_features(
         .last()
     )
 
-    latest_stats = pd.DataFrame(
-        {
-            "season": latest_rows["season"],
-            "team_id": latest_rows["team_id"],
-            "team_name": latest_rows["team_name"],
-            "games_played": latest_rows["games_played"] + 1,
-            "last_game_date": latest_rows["game_date"],
-            "adj_off_eff": latest_rows["cur_adj_off"],
-            "adj_def_eff": latest_rows["cur_adj_def"],
-            "adj_net_eff": latest_rows["cur_adj_net"],
-            "roll_off_eff": latest_rows["cur_raw_off_eff"],
-            "roll_def_eff": latest_rows["cur_raw_def_eff"],
-            "roll_two_pt_pct": latest_rows["cur_adj_two_pt_pct"],
-            "roll_three_pt_pct": latest_rows["cur_reg_three_pt_pct"],
-            "roll_three_pa_rate": latest_rows["cur_three_pa_rate"],
-            "roll_ft_pct": latest_rows["cur_reg_ft_pct"],
-            "roll_efg_pct": latest_rows["cur_efg_pct"],
-            "roll_tov_rate": latest_rows["cur_adj_tov_rate"],
-            "roll_oreb_rate": latest_rows["cur_adj_oreb_rate"],
-            "roll_ft_rate": latest_rows["cur_adj_ft_rate"],
-            "roll_opp_two_pt_pct": latest_rows["cur_adj_opp_two_pt_pct"],
-            "roll_opp_three_pt_pct": latest_rows["cur_reg_opp_three_pt_pct"],
-            "roll_opp_efg_pct": latest_rows["cur_opp_efg_pct"],
-            "roll_opp_tov_rate": latest_rows["cur_adj_opp_tov_rate"],
-            "roll_opp_oreb_rate": latest_rows["cur_adj_opp_oreb_rate"],
-            "roll_opp_ft_rate": latest_rows["cur_adj_opp_ft_rate"],
-            "roll_poss": latest_rows["cur_poss"],
-        }
+    latest_stats = _ensure_writable_df(
+        pd.DataFrame(
+            {
+                "season": latest_rows["season"],
+                "team_id": latest_rows["team_id"],
+                "team_name": latest_rows["team_name"],
+                "games_played": latest_rows["games_played"] + 1,
+                "last_game_date": latest_rows["game_date"],
+                "adj_off_eff": latest_rows["cur_adj_off"],
+                "adj_def_eff": latest_rows["cur_adj_def"],
+                "adj_net_eff": latest_rows["cur_adj_net"],
+                "roll_off_eff": latest_rows["cur_raw_off_eff"],
+                "roll_def_eff": latest_rows["cur_raw_def_eff"],
+                "roll_two_pt_pct": latest_rows["cur_adj_two_pt_pct"],
+                "roll_three_pt_pct": latest_rows["cur_reg_three_pt_pct"],
+                "roll_three_pa_rate": latest_rows["cur_three_pa_rate"],
+                "roll_ft_pct": latest_rows["cur_reg_ft_pct"],
+                "roll_efg_pct": latest_rows["cur_efg_pct"],
+                "roll_tov_rate": latest_rows["cur_adj_tov_rate"],
+                "roll_oreb_rate": latest_rows["cur_adj_oreb_rate"],
+                "roll_ft_rate": latest_rows["cur_adj_ft_rate"],
+                "roll_opp_two_pt_pct": latest_rows["cur_adj_opp_two_pt_pct"],
+                "roll_opp_three_pt_pct": latest_rows["cur_reg_opp_three_pt_pct"],
+                "roll_opp_efg_pct": latest_rows["cur_opp_efg_pct"],
+                "roll_opp_tov_rate": latest_rows["cur_adj_opp_tov_rate"],
+                "roll_opp_oreb_rate": latest_rows["cur_adj_opp_oreb_rate"],
+                "roll_opp_ft_rate": latest_rows["cur_adj_opp_ft_rate"],
+                "roll_poss": latest_rows["cur_poss"],
+            }
+        )
     )
 
     return rolled, latest_stats
@@ -752,11 +813,12 @@ def build_matchups_with_elo(
     (carrying over 35% between seasons for transfer-portal turnover), opponent-adjusted
     Four Factors, stylistic mismatch interactions, and OT-normalized targets.
     """
-    home_df = rolled[rolled["is_home"]].copy()
-    away_df = rolled[~rolled["is_home"]].copy()
+    rolled_w = _ensure_writable_df(rolled)
+    home_df = rolled_w[rolled_w["is_home"]].copy()
+    away_df = rolled_w[~rolled_w["is_home"]].copy()
 
-    if len(home_df) < 0.45 * len(rolled):
-        sorted_r = rolled.sort_values(["season", "game_date", "game_id", "team_id"])
+    if len(home_df) < 0.45 * len(rolled_w):
+        sorted_r = rolled_w.sort_values(["season", "game_date", "game_id", "team_id"])
         home_df = sorted_r.groupby(["season", "game_id"], as_index=False).nth(1)
         away_df = sorted_r.groupby(["season", "game_id"], as_index=False).nth(0)
 
@@ -766,10 +828,11 @@ def build_matchups_with_elo(
         suffixes=("_home", "_away"),
         how="inner",
     )
-    games = games.sort_values(["season", "game_date", "game_id"]).reset_index(drop=True)
+    games = _ensure_writable_df(
+        games.sort_values(["season", "game_date", "game_id"]).reset_index(drop=True)
+    )
 
     is_ot_game = _to_bool_series(games["is_ot_home"]) | _to_bool_series(games["is_ot_away"])
-    games["is_ot"] = is_ot_game
 
     elo_map: dict[int, float] = {}
     prev_season: int | None = None
@@ -777,8 +840,14 @@ def build_matchups_with_elo(
     pre_elo_home = np.zeros(len(games), dtype=float)
     pre_elo_away = np.zeros(len(games), dtype=float)
 
-    for idx, row in games.iterrows():
-        s = int(row["season"])
+    seasons_arr = games["season"].to_numpy(dtype=int, copy=True)
+    hid_arr = games["team_id_home"].to_numpy(dtype=int, copy=True)
+    aid_arr = games["team_id_away"].to_numpy(dtype=int, copy=True)
+    neutral_arr = _to_bool_series(games["neutral_site"])
+    raw_margin_arr = (games["pts_home"] - games["pts_away"]).to_numpy(dtype=float, copy=True)
+
+    for idx in range(len(games)):
+        s = int(seasons_arr[idx])
         if prev_season is not None and s != prev_season:
             # Lower offseason Elo carryover (35%) for transfer-portal roster turnover
             elo_map = {
@@ -786,104 +855,79 @@ def build_matchups_with_elo(
             }
         prev_season = s
 
-        hid = int(row["team_id_home"])
-        aid = int(row["team_id_away"])
+        hid = int(hid_arr[idx])
+        aid = int(aid_arr[idx])
         h_elo = elo_map.get(hid, base_elo)
         a_elo = elo_map.get(aid, base_elo)
 
         pre_elo_home[idx] = h_elo
         pre_elo_away[idx] = a_elo
 
-        hca = 0.0 if bool(row["neutral_site"]) else hca_elo
+        hca = 0.0 if neutral_arr[idx] else hca_elo
         elo_diff_adj = (h_elo + hca) - a_elo
         exp_home = 1.0 / (1.0 + 10.0 ** (-elo_diff_adj / 400.0))
 
-        raw_margin = float(row["pts_home"] - row["pts_away"])
-        effective_margin = raw_margin * (0.35 if bool(row["is_ot"]) else 1.0)
+        raw_margin = float(raw_margin_arr[idx])
+        effective_margin = raw_margin * (0.35 if is_ot_game[idx] else 1.0)
         capped_margin = float(_cap_blowout_margin(effective_margin, cap=BLOWOUT_CAP))
         actual_home = 1.0 if raw_margin > 0 else (0.5 if raw_margin == 0 else 0.0)
 
         mov_mult = ((abs(capped_margin) + 3.0) ** 0.8) / (7.5 + 0.006 * abs(elo_diff_adj))
-        delta = k_factor * mov_mult * (actual_home - exp_home)
+        shift = k_factor * mov_mult * (actual_home - exp_home)
+        elo_map[hid] = h_elo + shift
+        elo_map[aid] = a_elo - shift
 
-        elo_map[hid] = h_elo + delta
-        elo_map[aid] = a_elo - delta
-
-    games["elo_home"] = pre_elo_home
-    games["elo_away"] = pre_elo_away
-    games["elo_diff"] = games["elo_home"] - games["elo_away"]
-
-    games["adj_off_diff"] = games["pre_adj_off_home"] - games["pre_adj_off_away"]
-    games["adj_def_diff"] = games["pre_adj_def_home"] - games["pre_adj_def_away"]
-    games["adj_net_diff"] = games["pre_adj_net_home"] - games["pre_adj_net_away"]
-
-    games["pace_avg"] = 0.5 * (games["roll_poss_home"] + games["roll_poss_away"])
-    games["expected_margin_raw"] = games["adj_net_diff"] * (games["pace_avg"] / 68.0)
-
-    # Opponent-adjusted Four Factors differentials
-    games["two_pt_diff"] = games["pre_adj_two_pt_pct_home"] - games["pre_adj_two_pt_pct_away"]
-    games["three_pt_diff"] = (
-        games["roll_reg_three_pt_pct_home"] - games["roll_reg_three_pt_pct_away"]
+    adj_net_diff = games["pre_adj_net_home"] - games["pre_adj_net_away"]
+    pace_avg = 0.5 * (
+        games["roll_poss_home"].fillna(68.0) + games["roll_poss_away"].fillna(68.0)
     )
-    games["three_pa_rate_diff"] = (
-        games["roll_three_pa_rate_home"] - games["roll_three_pa_rate_away"]
-    )
-    games["ft_pct_diff"] = games["roll_reg_ft_pct_home"] - games["roll_reg_ft_pct_away"]
-    games["tov_diff"] = games["pre_adj_tov_rate_home"] - games["pre_adj_tov_rate_away"]
-    games["oreb_diff"] = games["pre_adj_oreb_rate_home"] - games["pre_adj_oreb_rate_away"]
-    games["ftr_diff"] = games["pre_adj_ft_rate_home"] - games["pre_adj_ft_rate_away"]
+    is_home_court = np.where(neutral_arr, 0.0, 1.0)
+    hca_eff = (2.0 * HCA_EFF_HALF) * is_home_court
 
-    games["opp_two_pt_diff"] = (
-        games["pre_adj_opp_two_pt_pct_home"] - games["pre_adj_opp_two_pt_pct_away"]
-    )
-    games["opp_three_pt_diff"] = (
-        games["roll_reg_opp_three_pt_pct_home"] - games["roll_reg_opp_three_pt_pct_away"]
-    )
-    games["opp_tov_diff"] = (
-        games["pre_adj_opp_tov_rate_home"] - games["pre_adj_opp_tov_rate_away"]
-    )
-    games["opp_oreb_diff"] = (
-        games["pre_adj_opp_oreb_rate_home"] - games["pre_adj_opp_oreb_rate_away"]
-    )
-    games["opp_ftr_diff"] = (
-        games["pre_adj_opp_ft_rate_home"] - games["pre_adj_opp_ft_rate_away"]
-    )
+    h_oreb_edge = games["pre_adj_oreb_rate_home"] + games["pre_adj_opp_oreb_rate_away"]
+    a_oreb_edge = games["pre_adj_oreb_rate_away"] + games["pre_adj_opp_oreb_rate_home"]
 
-    # Stylistic matchup interaction terms
-    games["oreb_mismatch_diff"] = (
-        games["pre_adj_oreb_rate_home"] * games["pre_adj_opp_oreb_rate_away"]
-        - games["pre_adj_oreb_rate_away"] * games["pre_adj_opp_oreb_rate_home"]
-    )
-    games["tov_mismatch_diff"] = (
-        games["pre_adj_tov_rate_away"] * games["pre_adj_opp_tov_rate_home"]
-        - games["pre_adj_tov_rate_home"] * games["pre_adj_opp_tov_rate_away"]
-    )
+    h_tov_force = games["pre_adj_opp_tov_rate_home"] + games["pre_adj_tov_rate_away"]
+    a_tov_force = games["pre_adj_opp_tov_rate_away"] + games["pre_adj_tov_rate_home"]
 
-    games["is_home_court"] = (~games["neutral_site"]).astype(float)
-    games["rest_diff"] = games["days_rest_home"] - games["days_rest_away"]
-    games["b2b_diff"] = games["is_b2b_home"] - games["is_b2b_away"]
+    eff_margin_series = np.where(is_ot_game, 0.35 * raw_margin_arr, raw_margin_arr)
 
-    games["team_score_home"] = games["pts_home"]
-    games["team_score_away"] = games["pts_away"]
-    games["raw_point_margin"] = games["pts_home"] - games["pts_away"]
+    matchup_cols = {
+        "is_ot": is_ot_game,
+        "elo_home": pre_elo_home,
+        "elo_away": pre_elo_away,
+        "elo_diff": pre_elo_home - pre_elo_away,
+        "adj_off_diff": games["pre_adj_off_home"] - games["pre_adj_off_away"],
+        "adj_def_diff": games["pre_adj_def_away"] - games["pre_adj_def_home"],
+        "adj_net_diff": adj_net_diff,
+        "pace_avg": pace_avg,
+        "is_home_court": is_home_court,
+        "expected_margin_raw": (adj_net_diff + hca_eff) * (pace_avg / 100.0),
+        "two_pt_diff": games["pre_adj_two_pt_pct_home"] - games["pre_adj_two_pt_pct_away"],
+        "three_pt_diff": games["roll_reg_three_pt_pct_home"] - games["roll_reg_three_pt_pct_away"],
+        "three_pa_rate_diff": games["roll_three_pa_rate_home"].fillna(0.37)
+        - games["roll_three_pa_rate_away"].fillna(0.37),
+        "ft_pct_diff": games["roll_reg_ft_pct_home"] - games["roll_reg_ft_pct_away"],
+        "tov_diff": games["pre_adj_tov_rate_home"] - games["pre_adj_tov_rate_away"],
+        "oreb_diff": games["pre_adj_oreb_rate_home"] - games["pre_adj_oreb_rate_away"],
+        "ftr_diff": games["pre_adj_ft_rate_home"] - games["pre_adj_ft_rate_away"],
+        "opp_two_pt_diff": games["pre_adj_opp_two_pt_pct_home"] - games["pre_adj_opp_two_pt_pct_away"],
+        "opp_three_pt_diff": games["roll_reg_opp_three_pt_pct_home"]
+        - games["roll_reg_opp_three_pt_pct_away"],
+        "opp_tov_diff": games["pre_adj_opp_tov_rate_home"] - games["pre_adj_opp_tov_rate_away"],
+        "opp_oreb_diff": games["pre_adj_opp_oreb_rate_home"] - games["pre_adj_opp_oreb_rate_away"],
+        "opp_ftr_diff": games["pre_adj_opp_ft_rate_home"] - games["pre_adj_opp_ft_rate_away"],
+        "oreb_mismatch_diff": h_oreb_edge - a_oreb_edge,
+        "tov_mismatch_diff": h_tov_force - a_tov_force,
+        "rest_diff": games["days_rest_home"] - games["days_rest_away"],
+        "b2b_diff": games["is_b2b_home"] - games["is_b2b_away"],
+        "raw_point_margin": raw_margin_arr,
+        "point_margin": _cap_blowout_margin(eff_margin_series, cap=BLOWOUT_CAP),
+        "home_win": (raw_margin_arr > 0).astype(int),
+    }
 
-    ot_scale = np.where(games["is_ot"].to_numpy(dtype=bool), 0.35, 1.0)
-    games["point_margin"] = _cap_blowout_margin(
-        games["raw_point_margin"].to_numpy(dtype=float) * ot_scale, cap=BLOWOUT_CAP
-    )
-    games["home_win"] = (games["raw_point_margin"] > 0).astype(int)
-
+    games = pd.concat([games, pd.DataFrame(matchup_cols, index=games.index)], axis=1)
     return games, elo_map
-
-
-def compute_days_rest(last_game_date, target_date=None) -> float:
-    """Calculate capped days of rest (1 to 7) entering `target_date`."""
-    if target_date is None or pd.isna(last_game_date):
-        return 4.0
-    t_dt = pd.Timestamp(target_date).normalize()
-    l_dt = pd.Timestamp(last_game_date).normalize()
-    diff = (t_dt - l_dt).days
-    return float(np.clip(diff, 1.0, 7.0))
 
 
 def build_feature_row(
@@ -892,85 +936,100 @@ def build_feature_row(
     neutral_site: bool = False,
     game_date=None,
 ) -> dict[str, float]:
-    """
-    Build a single matchup feature dictionary aligned with `FEATURES` for live
-    predictions in Today's Games and Matchup Predictor.
-    """
+    """Build a single matchup feature dictionary matching `FEATURES` exactly."""
+    h_elo = float(h_row.get("elo", 1500.0))
+    a_elo = float(a_row.get("elo", 1500.0))
+    elo_diff = h_elo - a_elo
+
+    h_off = float(h_row.get("adj_off_eff", LEAGUE_AVG_EFF))
+    a_off = float(a_row.get("adj_off_eff", LEAGUE_AVG_EFF))
+    h_def = float(h_row.get("adj_def_eff", LEAGUE_AVG_EFF))
+    a_def = float(a_row.get("adj_def_eff", LEAGUE_AVG_EFF))
+    h_net = float(h_row.get("adj_net_eff", h_off - h_def))
+    a_net = float(a_row.get("adj_net_eff", a_off - a_def))
+
+    adj_off_diff = h_off - a_off
+    adj_def_diff = a_def - h_def
+    adj_net_diff = h_net - a_net
+
+    h_poss = float(h_row.get("roll_poss", 68.0))
+    a_poss = float(a_row.get("roll_poss", 68.0))
+    pace_avg = 0.5 * (h_poss + a_poss)
+    is_home_court = 0.0 if neutral_site else 1.0
+    hca_eff = (2.0 * HCA_EFF_HALF) * is_home_court
+    expected_margin_raw = (adj_net_diff + hca_eff) * (pace_avg / 100.0)
+
+    h_2p = float(h_row.get("roll_two_pt_pct", 0.500))
+    a_2p = float(a_row.get("roll_two_pt_pct", 0.500))
+    h_3p = float(h_row.get("roll_three_pt_pct", LEAGUE_AVG_3PT))
+    a_3p = float(a_row.get("roll_three_pt_pct", LEAGUE_AVG_3PT))
+    h_3par = float(h_row.get("roll_three_pa_rate", 0.370))
+    a_3par = float(a_row.get("roll_three_pa_rate", 0.370))
+    h_ft = float(h_row.get("roll_ft_pct", LEAGUE_AVG_FT))
+    a_ft = float(a_row.get("roll_ft_pct", LEAGUE_AVG_FT))
+    h_tov = float(h_row.get("roll_tov_rate", 0.180))
+    a_tov = float(a_row.get("roll_tov_rate", 0.180))
+    h_oreb = float(h_row.get("roll_oreb_rate", 0.285))
+    a_oreb = float(a_row.get("roll_oreb_rate", 0.285))
+    h_ftr = float(h_row.get("roll_ft_rate", 0.320))
+    a_ftr = float(a_row.get("roll_ft_rate", 0.320))
+
+    h_opp_2p = float(h_row.get("roll_opp_two_pt_pct", 0.500))
+    a_opp_2p = float(a_row.get("roll_opp_two_pt_pct", 0.500))
+    h_opp_3p = float(h_row.get("roll_opp_three_pt_pct", LEAGUE_AVG_3PT))
+    a_opp_3p = float(a_row.get("roll_opp_three_pt_pct", LEAGUE_AVG_3PT))
+    h_opp_tov = float(h_row.get("roll_opp_tov_rate", 0.180))
+    a_opp_tov = float(a_row.get("roll_opp_tov_rate", 0.180))
+    h_opp_oreb = float(h_row.get("roll_opp_oreb_rate", 0.285))
+    a_opp_oreb = float(a_row.get("roll_opp_oreb_rate", 0.285))
+    h_opp_ftr = float(h_row.get("roll_opp_ft_rate", 0.320))
+    a_opp_ftr = float(a_row.get("roll_opp_ft_rate", 0.320))
+
+    oreb_mismatch_diff = (h_oreb + a_opp_oreb) - (a_oreb + h_opp_oreb)
+    tov_mismatch_diff = (h_opp_tov + a_tov) - (a_opp_tov + h_tov)
+
     h_rest = compute_days_rest(h_row.get("last_game_date"), game_date)
     a_rest = compute_days_rest(a_row.get("last_game_date"), game_date)
-    h_b2b = 1.0 if h_rest == 1.0 else 0.0
-    a_b2b = 1.0 if a_rest == 1.0 else 0.0
-
-    adj_net_diff = float(h_row["adj_net_eff"]) - float(a_row["adj_net_eff"])
-    pace_avg = 0.5 * (float(h_row["roll_poss"]) + float(a_row["roll_poss"]))
-
-    h_oreb = float(h_row["roll_oreb_rate"])
-    a_oreb = float(a_row["roll_oreb_rate"])
-    h_opp_oreb = float(h_row["roll_opp_oreb_rate"])
-    a_opp_oreb = float(a_row["roll_opp_oreb_rate"])
-
-    h_tov = float(h_row["roll_tov_rate"])
-    a_tov = float(a_row["roll_tov_rate"])
-    h_opp_tov = float(h_row["roll_opp_tov_rate"])
-    a_opp_tov = float(a_row["roll_opp_tov_rate"])
+    rest_diff = h_rest - a_rest
+    b2b_diff = (1.0 if h_rest == 1.0 else 0.0) - (1.0 if a_rest == 1.0 else 0.0)
 
     return {
-        "elo_diff": float(h_row["elo"]) - float(a_row["elo"]),
-        "adj_off_diff": float(h_row["adj_off_eff"]) - float(a_row["adj_off_eff"]),
-        "adj_def_diff": float(h_row["adj_def_eff"]) - float(a_row["adj_def_eff"]),
+        "elo_diff": elo_diff,
+        "adj_off_diff": adj_off_diff,
+        "adj_def_diff": adj_def_diff,
         "adj_net_diff": adj_net_diff,
-        "expected_margin_raw": adj_net_diff * (pace_avg / 68.0),
-        "two_pt_diff": float(h_row["roll_two_pt_pct"]) - float(a_row["roll_two_pt_pct"]),
-        "three_pt_diff": float(h_row["roll_three_pt_pct"]) - float(a_row["roll_three_pt_pct"]),
-        "three_pa_rate_diff": float(h_row["roll_three_pa_rate"]) - float(a_row["roll_three_pa_rate"]),
-        "ft_pct_diff": float(h_row.get("roll_ft_pct", LEAGUE_AVG_FT)) - float(a_row.get("roll_ft_pct", LEAGUE_AVG_FT)),
+        "expected_margin_raw": expected_margin_raw,
+        "two_pt_diff": h_2p - a_2p,
+        "three_pt_diff": h_3p - a_3p,
+        "three_pa_rate_diff": h_3par - a_3par,
+        "ft_pct_diff": h_ft - a_ft,
         "tov_diff": h_tov - a_tov,
         "oreb_diff": h_oreb - a_oreb,
-        "ftr_diff": float(h_row["roll_ft_rate"]) - float(a_row["roll_ft_rate"]),
-        "opp_two_pt_diff": float(h_row["roll_opp_two_pt_pct"]) - float(a_row["roll_opp_two_pt_pct"]),
-        "opp_three_pt_diff": float(h_row["roll_opp_three_pt_pct"]) - float(a_row["roll_opp_three_pt_pct"]),
+        "ftr_diff": h_ftr - a_ftr,
+        "opp_two_pt_diff": h_opp_2p - a_opp_2p,
+        "opp_three_pt_diff": h_opp_3p - a_opp_3p,
         "opp_tov_diff": h_opp_tov - a_opp_tov,
         "opp_oreb_diff": h_opp_oreb - a_opp_oreb,
-        "opp_ftr_diff": float(h_row["roll_opp_ft_rate"]) - float(a_row["roll_opp_ft_rate"]),
-        "oreb_mismatch_diff": (h_oreb * a_opp_oreb) - (a_oreb * h_opp_oreb),
-        "tov_mismatch_diff": (a_tov * h_opp_tov) - (h_tov * a_opp_tov),
+        "opp_ftr_diff": h_opp_ftr - a_opp_ftr,
+        "oreb_mismatch_diff": oreb_mismatch_diff,
+        "tov_mismatch_diff": tov_mismatch_diff,
         "pace_avg": pace_avg,
-        "is_home_court": 0.0 if neutral_site else 1.0,
-        "rest_diff": h_rest - a_rest,
-        "b2b_diff": h_b2b - a_b2b,
+        "is_home_court": is_home_court,
+        "rest_diff": rest_diff,
+        "b2b_diff": b2b_diff,
     }
 
 
-def load_closing_spreads_archive(
-    archive_path: str | Path = "espn_closing_spreads.csv",
-) -> pd.DataFrame:
-    """Load persisted closing spreads from CSV."""
-    path = Path(archive_path)
-    if not path.exists():
-        return pd.DataFrame(columns=["game_id", "home_point", "provider", "updated_at"])
-    try:
-        df = pd.read_csv(path, dtype={"game_id": str})
-        if "game_id" in df.columns:
-            df["game_id"] = df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
-        return df
-    except Exception:
-        return pd.DataFrame(columns=["game_id", "home_point", "provider", "updated_at"])
-
-
-def archive_closing_spreads(
-    snapshot: dict[str, dict],
-    archive_path: str | Path = "espn_closing_spreads.csv",
-) -> pd.DataFrame:
-    """
-    Persist pre-tip ESPN closing spreads keyed by `game_id` so finished games
-    retain their closing lines even after ESPN clears `pickcenter` post-game.
-    """
-    path = Path(archive_path)
-    existing = load_closing_spreads_archive(path)
+def archive_closing_spreads(snapshot: dict[str, dict], archive_path: Path) -> None:
+    """Persist ESPN pre-game/closing home spreads into a deduplicated CSV archive."""
+    if not snapshot:
+        return
 
     rows = []
-    now_iso = pd.Timestamp.utcnow().isoformat()
-    for event_id, info in snapshot.items():
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for gid, info in snapshot.items():
+        if not isinstance(info, dict):
+            continue
         hp = info.get("home_point")
         if hp is None:
             continue
@@ -980,114 +1039,128 @@ def archive_closing_spreads(
             continue
         if not np.isfinite(hp_val):
             continue
-        clean_id = str(event_id).replace(".0", "").strip()
+        clean_gid = str(gid).strip().replace(".0", "")
+        if not clean_gid:
+            continue
         rows.append(
             {
-                "game_id": clean_id,
+                "game_id": clean_gid,
                 "home_point": hp_val,
                 "provider": str(info.get("provider", "ESPN")),
                 "updated_at": now_iso,
             }
         )
 
-    if rows:
-        new_df = pd.DataFrame(rows)
-        combined = pd.concat([existing, new_df], ignore_index=True)
-        combined["game_id"] = combined["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
-        combined = combined.drop_duplicates(subset=["game_id"], keep="last")
-        try:
-            combined.to_csv(path, index=False)
-        except Exception:
-            pass
-        return combined
+    if not rows:
+        return
 
-    return existing
+    new_df = pd.DataFrame(rows)
+    existing_df = load_closing_spreads_archive(archive_path)
+    if not existing_df.empty:
+        combined = pd.concat([existing_df, new_df], ignore_index=True)
+    else:
+        combined = new_df
+
+    combined["game_id"] = combined["game_id"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+    combined = combined.drop_duplicates(subset=["game_id"], keep="last").reset_index(drop=True)
+
+    try:
+        combined.to_csv(archive_path, index=False)
+    except Exception:
+        pass
+
+
+def load_closing_spreads_archive(archive_path: Path) -> pd.DataFrame:
+    """Load archived closing spreads CSV (`game_id`, `home_point`, `provider`, `updated_at`)."""
+    cols = ["game_id", "home_point", "provider", "updated_at"]
+    if not archive_path.exists():
+        return pd.DataFrame(columns=cols)
+    try:
+        df = pd.read_csv(archive_path, dtype={"game_id": str})
+        if df.empty or "game_id" not in df.columns or "home_point" not in df.columns:
+            return pd.DataFrame(columns=cols)
+        df = _ensure_writable_df(df)
+        df["game_id"] = df["game_id"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        df["home_point"] = pd.to_numeric(df["home_point"], errors="coerce")
+        df = df.dropna(subset=["game_id", "home_point"])
+        df = df[df["game_id"] != ""].drop_duplicates(subset=["game_id"], keep="last").reset_index(drop=True)
+        for c in cols:
+            if c not in df.columns:
+                df[c] = ""
+        return df[cols]
+    except Exception:
+        return pd.DataFrame(columns=cols)
 
 
 def train_residual_model(
-    matchups_df: pd.DataFrame,
-    spreads_df: pd.DataFrame,
+    train_df: pd.DataFrame,
+    spreads_archive: pd.DataFrame,
     feature_cols: list[str] = FEATURES,
     min_samples: int = 150,
 ) -> dict | None:
     """
-    Train a recency- and stability-weighted RidgeCV model on
-    `ats_residual = actual_margin - vegas_margin`.
-    Returns None if fewer than `min_samples` spread-matched games are available yet.
+    Train a RidgeCV model predicting `(actual_margin - market_implied_home_margin)`
+    once at least `min_samples` closing lines are archived.
     """
-    if spreads_df is None or spreads_df.empty or "home_point" not in spreads_df.columns:
+    if train_df.empty or spreads_archive.empty:
         return None
 
-    m_df = matchups_df.copy()
-    m_df["game_id"] = m_df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
-    margin_col = "raw_point_margin" if "raw_point_margin" in m_df.columns else "point_margin"
+    t_df = train_df.copy()
+    t_df["game_id_clean"] = t_df["game_id"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
 
-    s_df = spreads_df[["game_id", "home_point"]].dropna().copy()
-    s_df["game_id"] = s_df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True)
-    s_df["home_point"] = pd.to_numeric(s_df["home_point"], errors="coerce")
-    s_df = s_df.dropna(subset=["home_point"]).drop_duplicates(subset=["game_id"], keep="last")
+    s_df = spreads_archive[["game_id", "home_point"]].copy()
+    s_df["game_id_clean"] = s_df["game_id"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
 
-    merged = m_df.merge(s_df, on="game_id", how="inner")
-    merged = merged.dropna(subset=feature_cols + [margin_col, "home_point"]).copy()
+    merged = t_df.merge(s_df[["game_id_clean", "home_point"]], on="game_id_clean", how="inner")
+    merged = merged.dropna(subset=list(feature_cols) + ["point_margin", "home_point"]).copy()
 
     if len(merged) < min_samples:
         return None
 
-    # home_point < 0 means home is favored -> vegas_home_margin > 0
-    merged["vegas_home_margin"] = -merged["home_point"]
-    raw_residual = (merged[margin_col] - merged["vegas_home_margin"]).to_numpy(dtype=float)
-    if "is_ot" in merged.columns:
-        raw_residual = raw_residual * np.where(_to_bool_series(merged["is_ot"]), 0.50, 1.0)
-    y_resid = _cap_blowout_margin(raw_residual, cap=RESIDUAL_CAP)
+    vegas_home_margin = -merged["home_point"].to_numpy(dtype=float, copy=True)
+    target_residual = np.clip(
+        merged["point_margin"].to_numpy(dtype=float, copy=True) - vegas_home_margin,
+        -RESIDUAL_CAP,
+        RESIDUAL_CAP,
+    )
 
-    sample_w = compute_sample_weights(merged)
-    X = merged[feature_cols].to_numpy(dtype=float)
+    X_raw = merged[list(feature_cols)].to_numpy(dtype=float, copy=True)
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
+    X_scaled = scaler.fit_transform(X_raw)
 
-    ridge_resid = RidgeCV(alphas=np.logspace(1.5, 4.5, 40), scoring="neg_mean_squared_error")
-    ridge_resid.fit(X_scaled, y_resid, sample_weight=sample_w)
+    alphas = np.logspace(1.0, 3.5, 25)
+    ridge = RidgeCV(alphas=alphas)
+    weights = compute_sample_weights(merged)
+    ridge.fit(X_scaled, target_residual, sample_weight=weights)
 
     return {
+        "model": ridge,
         "scaler": scaler,
-        "model": ridge_resid,
-        "alpha": float(ridge_resid.alpha_),
-        "n_samples": int(len(merged)),
         "feature_cols": list(feature_cols),
+        "n_samples": int(len(merged)),
+        "alpha": float(ridge.alpha_),
     }
 
 
 def predict_with_market_prior(
     feat_dict: dict[str, float],
     raw_margin_pred: float,
-    home_point: float | None,
-    residual_bundle: dict | None,
-    full_trust_samples: int = 500,
+    home_point: float,
+    residual_bundle: dict | None = None,
 ) -> tuple[float, str]:
     """
-    Combine the box-score model with the closing ESPN spread:
-    - If no spread is posted yet: falls back to `raw_margin_pred`.
-    - If spread exists but <150 historical spread games exist: uses a conservative
-      75% market / 25% box-score prior blend so injury news isn't ignored.
-    - Once residual RidgeCV is trained: predicts `vegas_home_margin + w * resid_pred`,
-      ramping weight `w` linearly to 1.0 at `full_trust_samples` games.
+    Combine market line (`home_point`, negative = Home favored) with either the
+    trained Residual RidgeCV adjustment or a 75/25 warmup blend.
     """
-    if home_point is None or not np.isfinite(float(home_point)):
-        return float(raw_margin_pred), "Box-Score Only"
-
     vegas_home_margin = -float(home_point)
 
-    if residual_bundle is None:
-        blended = 0.75 * vegas_home_margin + 0.25 * float(raw_margin_pred)
-        return float(blended), "Market Warmup (75/25)"
+    if residual_bundle is not None:
+        f_cols = residual_bundle["feature_cols"]
+        x_vec = np.array([[float(feat_dict.get(c, 0.0)) for c in f_cols]], dtype=float)
+        x_scaled = residual_bundle["scaler"].transform(x_vec)
+        res_pred = float(residual_bundle["model"].predict(x_scaled)[0])
+        res_pred = float(np.clip(res_pred, -RESIDUAL_CAP, RESIDUAL_CAP))
+        return vegas_home_margin + res_pred, "Residual RidgeCV"
 
-    cols = residual_bundle["feature_cols"]
-    x_vec = np.array([[float(feat_dict.get(c, 0.0)) for c in cols]], dtype=float)
-    x_scaled = residual_bundle["scaler"].transform(x_vec)
-    resid_pred = float(residual_bundle["model"].predict(x_scaled)[0])
-
-    n = residual_bundle["n_samples"]
-    trust_w = float(np.clip(n / float(full_trust_samples), 0.35, 1.0))
-
-    final_margin = vegas_home_margin + trust_w * resid_pred
-    return float(final_margin), f"Residual Ridge (n={n})"
+    blended = 0.75 * vegas_home_margin + 0.25 * float(raw_margin_pred)
+    return blended, "Market Warmup (75/25)"
