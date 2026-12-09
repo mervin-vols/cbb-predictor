@@ -720,18 +720,306 @@ def build_comparison_table(h_row: pd.Series, a_row: pd.Series, game_date=None) -
 
 
 def render_card(title: str, value_html: str, subtext: str = ""):
-    st.markdown(
-        f"""
-        <div style="
-            border: 1px solid rgba(128, 128, 128, 0.25);
-            border-radius: 10px;
-            padding: 12px 14px;
-            min-height: 112px;
-        ">
-            <div style="font-size: 0.8rem; opacity: 0.75; margin-bottom: 6px; line-height: 1.2;">
-                {html.escape(title)}
-            </div>
-            <div style="font-size: 1.35rem; font-weight: 700; line-height: 1.25; white-space: normal; word-break: break-word;">
-                {value_html}
-            </div>
-            <div style="font-size: 0.8
+    card_html = (
+        '<div style="border:1px solid rgba(128,128,128,0.25);border-radius:10px;padding:12px 14px;min-height:112px;">'
+        f'<div style="font-size:0.8rem;opacity:0.75;margin-bottom:6px;line-height:1.2;">{html.escape(title)}</div>'
+        f'<div style="font-size:1.35rem;font-weight:700;line-height:1.25;white-space:normal;word-break:break-word;">{value_html}</div>'
+        f'<div style="font-size:0.8rem;opacity:0.8;margin-top:6px;line-height:1.25;white-space:normal;">{html.escape(subtext)}</div>'
+        "</div>"
+    )
+    st.markdown(card_html, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Sidebar Controls & Model Initialization
+# ---------------------------------------------------------------------------
+st.title("NCAA Division I Basketball Predictor")
+
+initial_snapshot = _load_odds_snapshot()
+initial_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
+archived_spread_count = len(initial_archive)
+
+with st.sidebar:
+    st.header("Model Settings")
+    current_season = st.selectbox("Active Season", options=[2027, 2026], index=0)
+    use_market_prior = st.checkbox(
+        "Anchor projections to ESPN lines (Injury/News Proxy)",
+        value=True,
+        help="Uses Residual RidgeCV (once 150+ closing lines are archived) or a 75/25 market warmup blend so injury news priced into spreads is respected.",
+    )
+    ewm_span = st.slider("Rolling EWMA Span (games)", min_value=5, max_value=20, value=10)
+    prior_weight = st.slider(
+        "Preseason Prior Decay (games)",
+        min_value=0,
+        max_value=15,
+        value=4,
+        help="Games required for current-season opponent-adjusted efficiency to outweigh prior-season priors.",
+    )
+    min_games = st.slider("Min Games Filter (Training)", min_value=3, max_value=10, value=5)
+    include_live_season = st.checkbox(
+        "Include 2026–27 games in model weights",
+        value=False,
+        help="Keep unchecked in December so early-season small samples do not shift regression weights; enable in January.",
+    )
+
+    st.caption(f"Archived closing spreads: **{archived_spread_count:,}** (Residual Ridge activates at 150)")
+
+    if st.button("Refresh Latest Data & Lines", use_container_width=True):
+        st.cache_data.clear()
+        st.cache_resource.clear()
+        st.session_state.pop("espn_odds_snapshot", None)
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Load Trained Pipeline & Active Season Ratings
+# ---------------------------------------------------------------------------
+train_seasons = tuple(range(2019, current_season + 1))
+test_season = current_season - 1
+
+(
+    games_df,
+    latest_stats,
+    current_elos,
+    margin_model,
+    win_model,
+    residual_bundle,
+    metrics,
+    latest_date,
+) = build_pipeline_artifacts(
+    seasons=train_seasons,
+    test_season=test_season,
+    ewm_span=ewm_span,
+    prior_weight=prior_weight,
+    min_games=min_games,
+    include_live_season_in_fit=include_live_season,
+    archive_count=archived_spread_count,
+    feature_schema=tuple(FEATURES),
+)
+
+active_stats_season = (
+    current_season
+    if (latest_stats["season"] == current_season).any()
+    else int(latest_stats["season"].max())
+)
+stats_df = _ensure_writable_df(
+    latest_stats[latest_stats["season"] == active_stats_season].copy()
+)
+stats_df["team_id"] = pd.to_numeric(stats_df["team_id"], errors="coerce").astype("Int64")
+stats_df["elo"] = stats_df["team_id"].map(current_elos).fillna(1500.0)
+
+team_by_id = {
+    int(row["team_id"]): row
+    for _, row in stats_df.dropna(subset=["team_id"]).iterrows()
+}
+team_names = sorted(stats_df["team_name"].dropna().unique().tolist())
+team_by_name = {
+    row["team_name"]: row
+    for _, row in stats_df.dropna(subset=["team_name"]).iterrows()
+}
+
+st.caption(
+    f"Box-score data through **{latest_date.strftime('%Y-%m-%d') if pd.notna(latest_date) else 'N/A'}** "
+    f"• Holdout ({metrics['eval_season']}) MAE: **{metrics['mae']:.2f} pts** "
+    f"• Win Acc: **{metrics['accuracy']:.1%}**"
+)
+
+tab_slate, tab_matchup, tab_perf = st.tabs(
+    ["Today's Slate & Live Lines", "Custom Matchup Simulator", "Model Performance"]
+)
+
+# ---------------------------------------------------------------------------
+# Tab 1: Daily ESPN Slate & Projections
+# ---------------------------------------------------------------------------
+with tab_slate:
+    today_et = datetime.now(ZoneInfo("America/New_York")).date()
+    col_date, col_bf = st.columns([2, 1])
+    with col_date:
+        slate_date = st.date_input("Slate Date (ET)", value=today_et)
+    with col_bf:
+        st.write("")
+        backfill_odds = st.checkbox("Backfill final game closing lines", value=False)
+
+    slate_games, espn_err = fetch_espn_scoreboard(
+        slate_date, backfill_completed_odds=backfill_odds
+    )
+    if espn_err:
+        st.warning(espn_err)
+
+    if not slate_games:
+        st.info("No D1 games found on ESPN for the selected date.")
+    else:
+        oos_lookup = (
+            build_out_of_sample_lookup(
+                games_df,
+                track_season=current_season,
+                ewm_span=ewm_span,
+                prior_weight=prior_weight,
+                min_games=min_games,
+                use_market_prior=use_market_prior,
+                archive_count=archived_spread_count,
+                feature_schema=tuple(FEATURES),
+            )
+            if slate_date < today_et
+            else {}
+        )
+
+        rows = []
+        for g in slate_games:
+            h_row = team_by_id.get(g["home_id"])
+            a_row = team_by_id.get(g["away_id"])
+            if h_row is None or a_row is None:
+                continue
+
+            home_name = h_row["team_name"]
+            away_name = a_row["team_name"]
+
+            if g["state"] == "post" and g["game_id"] in oos_lookup:
+                oos = oos_lookup[g["game_id"]]
+                pred_spread = oos["pred_margin"]
+                home_prob = oos["pred_home_prob"]
+                mode_label = f"OOS ({oos['pred_mode']})"
+            else:
+                pred_spread, _, home_prob, mode_label = predict_matchup_rows(
+                    h_row=h_row,
+                    a_row=a_row,
+                    margin_model=margin_model,
+                    win_model=win_model,
+                    neutral_site=g["neutral_site"],
+                    game_date=slate_date,
+                    home_point=g["home_point"],
+                    residual_bundle=residual_bundle,
+                    use_market_prior=use_market_prior,
+                )
+
+            mkt_str, edge_str, abs_edge = format_market_and_edge(
+                home_name, away_name, pred_spread, g["home_point"]
+            )
+            fav_prob = home_prob if pred_spread >= 0 else (1.0 - home_prob)
+            fav_name = home_name if pred_spread >= 0 else away_name
+
+            rows.append(
+                {
+                    "Status / Tip": g["status_display"],
+                    "Matchup": f"{away_name} @ {home_name}" + (" (N)" if g["neutral_site"] else ""),
+                    "Model Line": format_spread_text(home_name, away_name, pred_spread),
+                    "ESPN Line": mkt_str,
+                    "Value / Edge": edge_str,
+                    "Win Prob": f"{fav_name} {fav_prob:.1%} ({prob_to_american_odds(fav_prob)})",
+                    "Mode": mode_label,
+                    "_abs_edge": abs_edge,
+                }
+            )
+
+        if rows:
+            slate_df = pd.DataFrame(rows).sort_values("_abs_edge", ascending=False)
+            st.dataframe(
+                slate_df.drop(columns=["_abs_edge"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("Teams on today's ESPN slate have not yet met the minimum games filter.")
+
+# ---------------------------------------------------------------------------
+# Tab 2: Custom Matchup Simulator
+# ---------------------------------------------------------------------------
+with tab_matchup:
+    if len(team_names) >= 2:
+        c1, c2, c3, c4 = st.columns([3, 3, 2, 2])
+        with c1:
+            away_sel = st.selectbox("Away Team", team_names, index=0)
+        with c2:
+            home_sel = st.selectbox("Home Team", team_names, index=1)
+        with c3:
+            neutral_sel = st.checkbox("Neutral Court", value=False)
+        with c4:
+            manual_spread_str = st.text_input(
+                "Market Home Spread (optional)", placeholder="e.g. -4.5"
+            )
+
+        manual_hp = None
+        if manual_spread_str.strip():
+            try:
+                manual_hp = float(manual_spread_str.strip())
+            except ValueError:
+                st.warning("Enter a numeric spread from the home team's perspective (e.g., -4.5).")
+
+        h_row = team_by_name[home_sel]
+        a_row = team_by_name[away_sel]
+        sim_date = datetime.now(ZoneInfo("America/New_York")).date()
+
+        final_sp, raw_sp, h_prob, mode_lbl = predict_matchup_rows(
+            h_row=h_row,
+            a_row=a_row,
+            margin_model=margin_model,
+            win_model=win_model,
+            neutral_site=neutral_sel,
+            game_date=sim_date,
+            home_point=manual_hp,
+            residual_bundle=residual_bundle,
+            use_market_prior=use_market_prior,
+        )
+        mkt_str, edge_str, _ = format_market_and_edge(
+            home_sel, away_sel, final_sp, manual_hp
+        )
+
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            render_card(
+                "Projected Spread",
+                html.escape(format_spread_text(home_sel, away_sel, final_sp)),
+                f"Pure box-score: {format_spread_text(home_sel, away_sel, raw_sp)}",
+            )
+        with k2:
+            render_card(
+                f"{home_sel} Win Prob",
+                f"{h_prob:.1%}",
+                f"Fair ML: {prob_to_american_odds(h_prob)}",
+            )
+        with k3:
+            render_card(
+                f"{away_sel} Win Prob",
+                f"{1.0 - h_prob:.1%}",
+                f"Fair ML: {prob_to_american_odds(1.0 - h_prob)}",
+            )
+        with k4:
+            render_card(
+                "Market Edge",
+                html.escape(edge_str),
+                f"Market: {mkt_str} • {mode_lbl}",
+            )
+
+        st.subheader("Opponent-Adjusted Four Factors & Efficiency")
+        comp_df = build_comparison_table(h_row, a_row, game_date=sim_date)
+        st.dataframe(comp_df, use_container_width=True, hide_index=True)
+
+# ---------------------------------------------------------------------------
+# Tab 3: Holdout Validation Metrics
+# ---------------------------------------------------------------------------
+with tab_perf:
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        render_card(
+            f"{metrics['eval_season']} Holdout MAE",
+            f"{metrics['mae']:.2f} pts",
+            f"RMSE: {metrics['rmse']:.2f} pts ({metrics['test_games']:,} games)",
+        )
+    with m2:
+        render_card(
+            "Straight-Up Accuracy",
+            f"{metrics['accuracy']:.1%}",
+            f"Brier Score: {metrics['brier']:.4f}",
+        )
+    with m3:
+        render_card(
+            "Log Loss",
+            f"{metrics['log_loss']:.4f}",
+            f"Ridge Alpha: {metrics['best_alpha']:.1f}",
+        )
+    with m4:
+        render_card(
+            "Live Training Pool",
+            f"{metrics['live_train_games']:,} games",
+            f"Live Alpha: {metrics['live_best_alpha']:.1f}",
+        )
