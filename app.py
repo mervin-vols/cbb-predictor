@@ -23,16 +23,21 @@ from sklearn.preprocessing import StandardScaler
 
 from cbb_pipeline import (
     FEATURES,
+    LEAGUE_AVG_FT,
     SDV_MBB_REPOS,
     _build_http_session,
     _fetch_release_asset_map,
     _has_parquet_engine,
     _to_bool_series,
+    archive_closing_spreads,
     build_feature_row,
     build_matchups_with_elo,
     compute_days_rest,
     engineer_team_rolling_features,
+    load_closing_spreads_archive,
     load_seasons,
+    predict_with_market_prior,
+    train_residual_model,
 )
 
 st.set_page_config(page_title="NCAA D1 CBB Predictor", layout="wide")
@@ -46,6 +51,7 @@ CORE_ODDS_URL = (
     "mens-college-basketball/events/{event_id}/competitions/{comp_id}/odds"
 )
 ODDS_CACHE_PATH = Path("espn_odds_snapshot.json")
+CLOSING_ARCHIVE_PATH = Path("espn_closing_spreads.csv")
 RIDGE_ALPHAS = np.logspace(0.5, 3.0, 25)
 
 
@@ -62,6 +68,8 @@ def _load_odds_snapshot() -> dict[str, dict]:
             except Exception:
                 disk_data = {}
         st.session_state["espn_odds_snapshot"] = disk_data
+        if disk_data:
+            archive_closing_spreads(disk_data, CLOSING_ARCHIVE_PATH)
     return st.session_state["espn_odds_snapshot"]
 
 
@@ -71,6 +79,7 @@ def _save_odds_snapshot(cache: dict[str, dict]) -> None:
         ODDS_CACHE_PATH.write_text(json.dumps(cache, indent=2))
     except Exception:
         pass
+    archive_closing_spreads(cache, CLOSING_ARCHIVE_PATH)
 
 
 def _parse_espn_home_spread(odds_obj: dict, home_abbr: str, away_abbr: str) -> float | None:
@@ -386,6 +395,7 @@ def build_pipeline_artifacts(
     prior_weight: float,
     min_games: int,
     include_live_season_in_fit: bool,
+    archive_count: int = 0,
 ):
     raw = get_raw_data(seasons)
     latest_date = pd.to_datetime(raw["game_date"]).max()
@@ -413,12 +423,15 @@ def build_pipeline_artifacts(
 
     pred_margin = eval_margin.predict(test[FEATURES])
     pred_prob = eval_win.predict_proba(test[FEATURES])[:, 1]
+    actual_eval_margin = (
+        test["raw_point_margin"] if "raw_point_margin" in test.columns else test["point_margin"]
+    )
 
     metrics = {
         "eval_season": eval_season,
         "test_games": len(test),
-        "mae": mean_absolute_error(test["point_margin"], pred_margin),
-        "rmse": root_mean_squared_error(test["point_margin"], pred_margin),
+        "mae": mean_absolute_error(actual_eval_margin, pred_margin),
+        "rmse": root_mean_squared_error(actual_eval_margin, pred_margin),
         "accuracy": accuracy_score(test["home_win"], pred_prob >= 0.5),
         "brier": brier_score_loss(test["home_win"], pred_prob),
         "log_loss": log_loss(test["home_win"], pred_prob),
@@ -435,7 +448,21 @@ def build_pipeline_artifacts(
     metrics["live_best_alpha"] = float(margin_model.named_steps["ridge"].alpha_)
     metrics["live_train_games"] = len(live_train)
 
-    return games, latest_stats, current_elos, margin_model, win_model, metrics, latest_date
+    spreads_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
+    residual_bundle = train_residual_model(
+        live_train, spreads_archive, feature_cols=FEATURES, min_samples=150
+    )
+
+    return (
+        games,
+        latest_stats,
+        current_elos,
+        margin_model,
+        win_model,
+        residual_bundle,
+        metrics,
+        latest_date,
+    )
 
 
 @st.cache_resource(ttl=21600, show_spinner=False)
@@ -445,6 +472,8 @@ def build_out_of_sample_lookup(
     ewm_span: int,
     prior_weight: float,
     min_games: int,
+    use_market_prior: bool = True,
+    archive_count: int = 0,
 ) -> dict[str, dict]:
     """
     Train strictly on seasons < `track_season` and pre-compute leak-free
@@ -467,19 +496,48 @@ def build_out_of_sample_lookup(
     oos_margin.fit(train[FEATURES], train["point_margin"])
     oos_win.fit(train[FEATURES], train["home_win"])
 
+    spreads_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
+    oos_residual_bundle = train_residual_model(
+        train, spreads_archive, feature_cols=FEATURES, min_samples=150
+    )
+    spread_map = (
+        dict(zip(spreads_archive["game_id"], spreads_archive["home_point"]))
+        if not spreads_archive.empty
+        else {}
+    )
+
     season_games = clean[clean["season"] == track_season].copy()
     if season_games.empty:
         return {}
 
-    season_games["pred_margin"] = oos_margin.predict(season_games[FEATURES])
-    season_games["pred_home_prob"] = oos_win.predict_proba(season_games[FEATURES])[:, 1]
+    raw_preds = oos_margin.predict(season_games[FEATURES])
+    box_probs = oos_win.predict_proba(season_games[FEATURES])[:, 1]
 
     lookup: dict[str, dict] = {}
-    for _, row in season_games.iterrows():
-        gid = str(row["game_id"])
+    for idx, (_, row) in enumerate(season_games.iterrows()):
+        gid = str(row["game_id"]).replace(".0", "")
+        raw_m = float(raw_preds[idx])
+        hp = spread_map.get(gid)
+
+        if use_market_prior and hp is not None and pd.notna(hp):
+            feat_dict = {c: float(row[c]) for c in FEATURES}
+            final_m, mode_str = predict_with_market_prior(
+                feat_dict=feat_dict,
+                raw_margin_pred=raw_m,
+                home_point=float(hp),
+                residual_bundle=oos_residual_bundle,
+            )
+            home_p = float(1.0 / (1.0 + np.exp(-final_m / 6.75)))
+        else:
+            final_m = raw_m
+            mode_str = "Box-Score Only"
+            home_p = float(box_probs[idx])
+
         lookup[gid] = {
-            "pred_margin": float(row["pred_margin"]),
-            "pred_home_prob": float(row["pred_home_prob"]),
+            "pred_margin": final_m,
+            "raw_box_margin": raw_m,
+            "pred_home_prob": home_p,
+            "pred_mode": mode_str,
             "games_played_home": int(row["games_played_home"]),
             "games_played_away": int(row["games_played_away"]),
         }
@@ -545,14 +603,34 @@ def predict_matchup_rows(
     win_model: Pipeline,
     neutral_site: bool,
     game_date=None,
-) -> tuple[float, float]:
+    home_point: float | None = None,
+    residual_bundle: dict | None = None,
+    use_market_prior: bool = True,
+) -> tuple[float, float, float, str]:
+    """
+    Returns (final_pred_spread, raw_box_spread, home_win_prob, prediction_mode).
+    """
     feat_dict = build_feature_row(
         h_row, a_row, neutral_site=neutral_site, game_date=game_date
     )
     X = pd.DataFrame([feat_dict])[FEATURES]
-    pred_spread = float(margin_model.predict(X)[0])
-    home_win_prob = float(win_model.predict_proba(X)[0, 1])
-    return pred_spread, home_win_prob
+    raw_spread = float(margin_model.predict(X)[0])
+    box_win_prob = float(win_model.predict_proba(X)[0, 1])
+
+    if use_market_prior and home_point is not None:
+        final_spread, mode_label = predict_with_market_prior(
+            feat_dict=feat_dict,
+            raw_margin_pred=raw_spread,
+            home_point=home_point,
+            residual_bundle=residual_bundle,
+        )
+        home_win_prob = float(1.0 / (1.0 + np.exp(-final_spread / 6.75)))
+    else:
+        final_spread = raw_spread
+        mode_label = "Box-Score Only"
+        home_win_prob = box_win_prob
+
+    return final_spread, raw_spread, home_win_prob, mode_label
 
 
 def build_comparison_table(h_row: pd.Series, a_row: pd.Series, game_date=None) -> pd.DataFrame:
@@ -569,6 +647,7 @@ def build_comparison_table(h_row: pd.Series, a_row: pd.Series, game_date=None) -
                 "2-Point FG% (Offense)",
                 "3-Point FG% (Regressed)",
                 "3-Point Attempt Rate",
+                "Free-Throw FG% (Regressed)",
                 "Turnover Rate (Offense)",
                 "Off. Rebound Rate",
                 "Free-Throw Rate",
@@ -587,6 +666,7 @@ def build_comparison_table(h_row: pd.Series, a_row: pd.Series, game_date=None) -
                 f"{h_row['roll_two_pt_pct']:.1%}",
                 f"{h_row['roll_three_pt_pct']:.1%}",
                 f"{h_row['roll_three_pa_rate']:.1%}",
+                f"{h_row.get('roll_ft_pct', LEAGUE_AVG_FT):.1%}",
                 f"{h_row['roll_tov_rate']:.1%}",
                 f"{h_row['roll_oreb_rate']:.1%}",
                 f"{h_row['roll_ft_rate']:.1%}",
@@ -605,6 +685,7 @@ def build_comparison_table(h_row: pd.Series, a_row: pd.Series, game_date=None) -
                 f"{a_row['roll_two_pt_pct']:.1%}",
                 f"{a_row['roll_three_pt_pct']:.1%}",
                 f"{a_row['roll_three_pa_rate']:.1%}",
+                f"{a_row.get('roll_ft_pct', LEAGUE_AVG_FT):.1%}",
                 f"{a_row['roll_tov_rate']:.1%}",
                 f"{a_row['roll_oreb_rate']:.1%}",
                 f"{a_row['roll_ft_rate']:.1%}",
@@ -648,9 +729,18 @@ def render_card(title: str, value_html: str, subtext: str = ""):
 # ---------------------------------------------------------------------------
 st.title("NCAA Division I Basketball Predictor")
 
+initial_snapshot = _load_odds_snapshot()
+initial_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
+archived_spread_count = len(initial_archive)
+
 with st.sidebar:
     st.header("Model Settings")
     current_season = st.selectbox("Active Season", options=[2027, 2026], index=0)
+    use_market_prior = st.checkbox(
+        "Anchor projections to ESPN lines (Injury/News Proxy)",
+        value=True,
+        help="Uses Residual RidgeCV (once 150+ closing lines are archived) or a 75/25 market warmup blend so injury news priced into spreads is respected.",
+    )
     ewm_span = st.slider("Rolling EWMA Span (games)", min_value=5, max_value=20, value=10)
     prior_weight = st.slider(
         "Preseason Prior Decay (games)",
@@ -666,6 +756,8 @@ with st.sidebar:
         help="Keep unchecked in December so early-season small samples do not shift regression weights; enable in January.",
     )
 
+    st.caption(f"Archived closing spreads: **{archived_spread_count:,}** (Residual Ridge activates at 150)")
+
     if st.button("Refresh Latest Data & Lines", use_container_width=True):
         st.cache_data.clear()
         st.cache_resource.clear()
@@ -673,13 +765,23 @@ with st.sidebar:
 
 seasons_to_load = (2022, 2023, 2024, 2025, 2026, 2027)
 try:
-    games_df, latest_stats, current_elos, margin_model, win_model, metrics, latest_date = build_pipeline_artifacts(
+    (
+        games_df,
+        latest_stats,
+        current_elos,
+        margin_model,
+        win_model,
+        residual_bundle,
+        metrics,
+        latest_date,
+    ) = build_pipeline_artifacts(
         seasons=seasons_to_load,
         test_season=2026,
         ewm_span=ewm_span,
         prior_weight=float(prior_weight),
         min_games=min_games,
         include_live_season_in_fit=include_live_season,
+        archive_count=archived_spread_count,
     )
 except Exception as exc:
     st.error(f"Data pipeline initialization error: {exc}")
@@ -695,9 +797,18 @@ if active_rating_season != current_season:
         f"displaying {active_rating_season} team ratings."
     )
 
+residual_status = (
+    f"Residual RidgeCV active (n={residual_bundle['n_samples']}, α={residual_bundle['alpha']:.0f})"
+    if (use_market_prior and residual_bundle is not None)
+    else (
+        f"Market Warmup Blend active ({archived_spread_count}/150 lines archived)"
+        if use_market_prior
+        else "Pure Box-Score Mode"
+    )
+)
 st.caption(
     f"SportsDataverse D1 box scores through {latest_date.strftime('%B %d, %Y')} • "
-    f"Opponent-Adjusted Efficiency + Decaying Priors + RidgeCV (α={metrics['live_best_alpha']:.1f})"
+    f"Transfer-Adjusted Priors + Blowout Cap + RidgeCV (α={metrics['live_best_alpha']:.1f}) • {residual_status}"
 )
 
 pool = (
@@ -741,11 +852,16 @@ tab_today, tab_matchup, tab_daily, tab_rankings, tab_backtest = st.tabs(
 with tab_today:
     et_today = datetime.now(ZoneInfo("America/New_York")).date()
 
-    c_date, c_search, c_sort = st.columns([1.2, 1.8, 1.2])
+    c_date, c_search, c_edge, c_sort = st.columns([1.1, 1.5, 1.2, 1.3])
     with c_date:
         selected_date = st.date_input("Slate Date (ET)", value=et_today)
     with c_search:
         team_filter = st.text_input("Filter by team", placeholder="e.g. Tennessee, Duke...")
+    with c_edge:
+        edge_filter = st.selectbox(
+            "Min ATS Edge",
+            ["All Games", "2.5+ pts (Playable)", "4.0+ pts (Strong)", "6.0+ pts (Max Edge)"],
+        )
     with c_sort:
         sort_by = st.selectbox(
             "Sort games by",
@@ -809,8 +925,16 @@ with tab_today:
             a_row = ratings_by_id.loc[aid]
             neutral = g["neutral_site"]
 
-            pred_spread, home_prob = predict_matchup_rows(
-                h_row, a_row, margin_model, win_model, neutral, game_date=selected_date
+            pred_spread, raw_box_spread, home_prob, mode_label = predict_matchup_rows(
+                h_row,
+                a_row,
+                margin_model,
+                win_model,
+                neutral,
+                game_date=selected_date,
+                home_point=g["home_point"],
+                residual_bundle=residual_bundle,
+                use_market_prior=use_market_prior,
             )
             away_prob = 1.0 - home_prob
 
@@ -833,11 +957,15 @@ with tab_today:
                     else pd.Timestamp.max.tz_localize("America/New_York"),
                     "_abs_spread": abs(pred_spread),
                     "_abs_edge": abs_edge,
+                    "_has_line": g["home_point"] is not None,
                     "Status / Tip (ET)": g["status_display"],
                     "Matchup": matchup_str,
                     "Site": "Neutral" if neutral else "Home",
                     "ESPN Spread": mkt_spread_str,
-                    "Projected Spread": format_spread_text(
+                    "Box-Score Line": format_spread_text(
+                        h_row["team_name"], a_row["team_name"], raw_box_spread
+                    ),
+                    "Projected Line": format_spread_text(
                         h_row["team_name"], a_row["team_name"], pred_spread
                     ),
                     "Model Edge": edge_str,
@@ -855,12 +983,38 @@ with tab_today:
                 "but none had both teams available in the current D1 ratings table."
             )
         else:
-            slate_df = pd.DataFrame(projections)
+            full_slate_df = pd.DataFrame(projections)
+            lined_count = int(full_slate_df["_has_line"].sum())
+            playable_count = int((full_slate_df["_has_line"] & (full_slate_df["_abs_edge"] >= 2.5)).sum())
+            strong_count = int((full_slate_df["_has_line"] & (full_slate_df["_abs_edge"] >= 4.0)).sum())
+
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                render_card("D1 Slate Games", f"{len(full_slate_df)}", f"{lined_count} games with ESPN lines")
+            with k2:
+                render_card("Playable Edges (2.5+)", f"{playable_count}", "Filters out coin-flip noise")
+            with k3:
+                render_card("Strong Edges (4.0+)", f"{strong_count}", "Highest-conviction ATS plays")
+            with k4:
+                render_card(
+                    "Projection Engine",
+                    "Market-Anchored" if use_market_prior else "Box-Score Only",
+                    "Residual Ridge / Warmup" if use_market_prior else "Pure team box features",
+                )
+
+            slate_df = full_slate_df.copy()
 
             if team_filter.strip():
                 slate_df = slate_df[
                     slate_df["Matchup"].str.contains(team_filter.strip(), case=False, na=False)
                 ]
+
+            if edge_filter.startswith("2.5+"):
+                slate_df = slate_df[slate_df["_has_line"] & (slate_df["_abs_edge"] >= 2.5)]
+            elif edge_filter.startswith("4.0+"):
+                slate_df = slate_df[slate_df["_has_line"] & (slate_df["_abs_edge"] >= 4.0)]
+            elif edge_filter.startswith("6.0+"):
+                slate_df = slate_df[slate_df["_has_line"] & (slate_df["_abs_edge"] >= 6.0)]
 
             if sort_by == "Tip-Off / Status":
                 slate_df = slate_df.sort_values("_tip_sort", ascending=True)
@@ -873,7 +1027,9 @@ with tab_today:
             elif sort_by == "Highest Home Win %":
                 slate_df = slate_df.sort_values("Home Win %", ascending=False)
 
-            display_df = slate_df.drop(columns=["_tip_sort", "_abs_spread", "_abs_edge"]).copy()
+            display_df = slate_df.drop(
+                columns=["_tip_sort", "_abs_spread", "_abs_edge", "_has_line"]
+            ).copy()
             display_df["Home Win %"] = display_df["Home Win %"].map(lambda p: f"{p:.1%}")
             display_df["Away Win %"] = display_df["Away Win %"].map(lambda p: f"{p:.1%}")
 
@@ -889,7 +1045,7 @@ with tab_matchup:
     if len(team_labels) < 2:
         st.warning("Not enough teams available to build a matchup.")
     else:
-        col_away, col_home, col_site = st.columns([2, 2, 1])
+        col_away, col_home, col_site, col_mkt = st.columns([1.8, 1.8, 1.1, 1.3])
         with col_away:
             away_label = st.selectbox("Away Team", options=team_labels, index=0)
         with col_home:
@@ -898,23 +1054,44 @@ with tab_matchup:
         with col_site:
             neutral_court = st.checkbox("Neutral Court", value=False)
             sim_date = st.date_input("Game Date", value=datetime.now(ZoneInfo("America/New_York")).date())
+        with col_mkt:
+            use_custom_line = st.checkbox("Anchor to Market Line", value=False)
+            custom_home_spread = st.number_input(
+                "Home Spread (e.g. -6.5)",
+                min_value=-45.0,
+                max_value=45.0,
+                value=-3.5,
+                step=0.5,
+                disabled=not use_custom_line,
+            )
 
         if away_label == home_label:
             st.info("Select two different teams to generate a projection.")
         else:
             h_row = label_to_row[home_label]
             a_row = label_to_row[away_label]
+            sim_home_pt = float(custom_home_spread) if use_custom_line else None
 
-            pred_spread, home_prob = predict_matchup_rows(
-                h_row, a_row, margin_model, win_model, neutral_court, game_date=sim_date
+            pred_spread, raw_box_spread, home_prob, mode_label = predict_matchup_rows(
+                h_row,
+                a_row,
+                margin_model,
+                win_model,
+                neutral_court,
+                game_date=sim_date,
+                home_point=sim_home_pt,
+                residual_bundle=residual_bundle,
+                use_market_prior=use_custom_line,
             )
             away_prob = 1.0 - home_prob
             spread_txt = format_spread_text(h_row["team_name"], a_row["team_name"], pred_spread)
+            box_txt = format_spread_text(h_row["team_name"], a_row["team_name"], raw_box_spread)
             fav_team = h_row["team_name"] if pred_spread >= 0 else a_row["team_name"]
 
             c1, c2, c3, c4 = st.columns(4)
             with c1:
-                render_card("Projected Line", html.escape(spread_txt), f"Favored: {fav_team}")
+                sub_line = f"Box-Score Line: {box_txt}" if use_custom_line else f"Favored: {fav_team}"
+                render_card("Projected Line", html.escape(spread_txt), sub_line)
             with c2:
                 render_card(
                     f"{h_row['team_name']} Win %",
@@ -929,7 +1106,7 @@ with tab_matchup:
                 )
             with c4:
                 est_poss = 0.5 * (float(h_row["roll_poss"]) + float(a_row["roll_poss"]))
-                render_card("Expected Tempo", f"{est_poss:.1f}", "Possessions per 40 min")
+                render_card("Expected Tempo", f"{est_poss:.1f}", f"Mode: {mode_label}")
 
             st.markdown("#### Team Efficiency & Four Factors Comparison")
             comp_df = build_comparison_table(h_row, a_row, game_date=sim_date)
@@ -938,9 +1115,9 @@ with tab_matchup:
 
 # === TAB 3: DAILY OUT-OF-SAMPLE ACCURACY ===
 with tab_daily:
-    st.subheader("Daily Out-of-Sample Results & ATS Tracking")
+    st.subheader("Daily Out-of-Sample Results & ATS Edge Breakdown")
 
-    c_season, c_day = st.columns([1, 1.5])
+    c_season, c_day, c_bucket = st.columns([1.0, 1.3, 1.2])
     with c_season:
         track_season = st.selectbox(
             "Tracking Season",
@@ -948,11 +1125,28 @@ with tab_daily:
             index=0,
         )
     with c_day:
-        default_track_date = latest_date.date() if pd.notna(latest_date) else datetime.now(ZoneInfo("America/New_York")).date()
-        track_date = st.date_input("Completed Slate Date (ET)", value=default_track_date, key="daily_acc_date")
+        default_track_date = (
+            latest_date.date()
+            if pd.notna(latest_date)
+            else datetime.now(ZoneInfo("America/New_York")).date()
+        )
+        track_date = st.date_input(
+            "Completed Slate Date (ET)", value=default_track_date, key="daily_acc_date"
+        )
+    with c_bucket:
+        daily_edge_filter = st.selectbox(
+            "Filter Graded Games by Edge",
+            ["All Graded Games", "2.5+ pts Edge", "4.0+ pts Edge", "6.0+ pts Edge"],
+        )
 
     oos_lookup = build_out_of_sample_lookup(
-        games_df, track_season, ewm_span, float(prior_weight), min_games
+        games_df,
+        track_season,
+        ewm_span,
+        float(prior_weight),
+        min_games,
+        use_market_prior=use_market_prior,
+        archive_count=archived_spread_count,
     )
     completed_games, comp_err = fetch_espn_scoreboard(track_date, backfill_completed_odds=True)
     if comp_err:
@@ -962,7 +1156,7 @@ with tab_daily:
     for g in completed_games:
         if g["state"] != "post" or g["home_score"] is None or g["away_score"] is None:
             continue
-        gid = str(g["game_id"])
+        gid = str(g["game_id"]).replace(".0", "")
         if gid not in oos_lookup:
             continue
 
@@ -976,23 +1170,35 @@ with tab_daily:
         su_correct = home_won == pred_home_win
 
         ats_result = "—"
+        abs_edge = 0.0
+        closing_str = "—"
         if g["home_point"] is not None:
-            vegas_home_margin = -float(g["home_point"])
+            hp = float(g["home_point"])
+            closing_str = (
+                "PK"
+                if abs(hp) < 0.05
+                else (f"{g['home_name_espn']} {hp:.1f}" if hp < 0 else f"{g['away_name_espn']} -{hp:.1f}")
+            )
+            vegas_home_margin = -hp
             model_diff = pred_margin - vegas_home_margin
+            abs_edge = abs(model_diff)
             actual_cover = actual_margin - vegas_home_margin
             if abs(actual_cover) < 1e-6:
                 ats_result = "Push"
-            elif abs(model_diff) >= 0.1:
+            elif abs_edge >= 0.5:
                 picked_home_cover = model_diff > 0
                 actual_home_cover = actual_cover > 0
                 ats_result = "Win" if picked_home_cover == actual_home_cover else "Loss"
 
         eval_rows.append(
             {
+                "_abs_edge": abs_edge,
                 "Matchup": f"{g['away_name_espn']} @ {g['home_name_espn']}",
                 "Final Score": f"{g['away_score']}-{g['home_score']}",
+                "Closing Line": closing_str,
                 "Actual Margin": f"{actual_margin:+.0f}",
                 "Model Margin": f"{pred_margin:+.1f}",
+                "Edge (pts)": f"{abs_edge:.1f}" if g["home_point"] is not None else "—",
                 "Abs Error": abs(actual_margin - pred_margin),
                 "Straight-Up": "Hit" if su_correct else "Miss",
                 "ATS Result": ats_result,
@@ -1005,25 +1211,47 @@ with tab_daily:
             f"(requires games meeting the {min_games}-game minimum filter in season {track_season})."
         )
     else:
-        res_df = pd.DataFrame(eval_rows)
-        su_acc = (res_df["Straight-Up"] == "Hit").mean()
-        daily_mae = res_df["Abs Error"].mean()
-        ats_graded = res_df[res_df["ATS Result"].isin(["Win", "Loss"])]
-        ats_str = (
-            f"{(ats_graded['ATS Result'] == 'Win').sum()}-{(ats_graded['ATS Result'] == 'Loss').sum()}"
-            if not ats_graded.empty
-            else "N/A"
-        )
+        full_res_df = pd.DataFrame(eval_rows)
+        su_acc = (full_res_df["Straight-Up"] == "Hit").mean()
+        daily_mae = full_res_df["Abs Error"].mean()
 
-        m1, m2, m3 = st.columns(3)
+        def _ats_bucket_summary(df_sub: pd.DataFrame, min_e: float) -> tuple[str, str]:
+            sub = df_sub[df_sub["ATS Result"].isin(["Win", "Loss"]) & (df_sub["_abs_edge"] >= min_e)]
+            if sub.empty:
+                return "0-0", "No qualifying plays"
+            wins = int((sub["ATS Result"] == "Win").sum())
+            losses = int((sub["ATS Result"] == "Loss").sum())
+            pct = wins / (wins + losses)
+            return f"{wins}-{losses} ({pct:.0%})", f"{wins + losses} graded plays"
+
+        all_ats_val, all_ats_sub = _ats_bucket_summary(full_res_df, 0.5)
+        b25_val, b25_sub = _ats_bucket_summary(full_res_df, 2.5)
+        b40_val, b40_sub = _ats_bucket_summary(full_res_df, 4.0)
+
+        m1, m2, m3, m4 = st.columns(4)
         with m1:
-            render_card("Straight-Up Accuracy", f"{su_acc:.1%}", f"{len(res_df)} graded D1 games")
+            render_card(
+                "Straight-Up / Slate MAE",
+                f"{su_acc:.1%} / {daily_mae:.1f}",
+                f"{len(full_res_df)} completed D1 games",
+            )
         with m2:
-            render_card("Slate Margin MAE", f"{daily_mae:.2f} pts", "Out-of-sample pre-game error")
+            render_card("All ATS (0.5+ Edge)", all_ats_val, all_ats_sub)
         with m3:
-            render_card("ATS Record vs. Closing", ats_str, f"{len(ats_graded)} games with lines")
+            render_card("Playable ATS (2.5+ Edge)", b25_val, b25_sub)
+        with m4:
+            render_card("Strong ATS (4.0+ Edge)", b40_val, b40_sub)
+
+        res_df = full_res_df.copy()
+        if daily_edge_filter.startswith("2.5+"):
+            res_df = res_df[res_df["_abs_edge"] >= 2.5]
+        elif daily_edge_filter.startswith("4.0+"):
+            res_df = res_df[res_df["_abs_edge"] >= 4.0]
+        elif daily_edge_filter.startswith("6.0+"):
+            res_df = res_df[res_df["_abs_edge"] >= 6.0]
 
         res_df["Abs Error"] = res_df["Abs Error"].map(lambda x: f"{x:.1f}")
+        res_df = res_df.drop(columns=["_abs_edge"])
         st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 
@@ -1046,6 +1274,7 @@ with tab_rankings:
             "Tempo": rank_df["roll_poss"].map(lambda v: f"{v:.1f}"),
             "2P%": rank_df["roll_two_pt_pct"].map(lambda v: f"{v:.1%}"),
             "3P% (Reg)": rank_df["roll_three_pt_pct"].map(lambda v: f"{v:.1%}"),
+            "FT% (Reg)": rank_df["roll_ft_pct"].map(lambda v: f"{v:.1%}"),
             "TOV%": rank_df["roll_tov_rate"].map(lambda v: f"{v:.1%}"),
             "OREB%": rank_df["roll_oreb_rate"].map(lambda v: f"{v:.1%}"),
         }
@@ -1068,7 +1297,7 @@ with tab_backtest:
         render_card(
             "Margin MAE / RMSE",
             f"{metrics['mae']:.2f} / {metrics['rmse']:.2f}",
-            "Points per game",
+            "Evaluated on uncapped raw margins",
         )
     with b3:
         render_card(
@@ -1083,12 +1312,30 @@ with tab_backtest:
             f"Live fit: {metrics['live_train_games']:,} games",
         )
 
-    st.markdown("#### Standardized Model Feature Weights")
-    coef_df = pd.DataFrame(
-        {
-            "Feature": FEATURES,
-            "Spread Weight (Ridge)": margin_model.named_steps["ridge"].coef_,
-            "Win Log-Odds Weight": win_model.named_steps["logreg"].coef_[0],
-        }
-    ).sort_values("Spread Weight (Ridge)", key=np.abs, ascending=False)
+    if residual_bundle is not None:
+        st.markdown(
+            f"#### Standardized Feature Weights (Base Margin + Market Residual RidgeCV, n={residual_bundle['n_samples']}, α={residual_bundle['alpha']:.0f})"
+        )
+        coef_df = pd.DataFrame(
+            {
+                "Feature": FEATURES,
+                "Base Spread Weight (Ridge)": margin_model.named_steps["ridge"].coef_,
+                "Market Residual Weight (Ridge)": residual_bundle["model"].coef_,
+                "Win Log-Odds Weight": win_model.named_steps["logreg"].coef_[0],
+            }
+        ).sort_values("Market Residual Weight (Ridge)", key=np.abs, ascending=False)
+    else:
+        st.markdown("#### Standardized Model Feature Weights")
+        st.caption(
+            f"Market-Residual RidgeCV weights will appear here automatically once 150 closing spreads "
+            f"are archived in `espn_closing_spreads.csv` (currently {archived_spread_count}/150)."
+        )
+        coef_df = pd.DataFrame(
+            {
+                "Feature": FEATURES,
+                "Spread Weight (Ridge)": margin_model.named_steps["ridge"].coef_,
+                "Win Log-Odds Weight": win_model.named_steps["logreg"].coef_[0],
+            }
+        ).sort_values("Spread Weight (Ridge)", key=np.abs, ascending=False)
+
     st.dataframe(coef_df, use_container_width=True, hide_index=True)
