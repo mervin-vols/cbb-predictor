@@ -561,7 +561,7 @@ def build_out_of_sample_lookup(
 
 
 # ---------------------------------------------------------------------------
-# Prediction, Market Edge & UI Helpers
+# Prediction, Market Edge, Bet Grading & UI Helpers
 # ---------------------------------------------------------------------------
 def prob_to_american_odds(prob: float) -> str:
     p = min(max(prob, 0.001), 0.999)
@@ -609,6 +609,47 @@ def format_market_and_edge(
         edge_str = f"{away_name} {sign}{away_pt:.1f} (+{abs_edge:.1f})"
 
     return mkt_str, edge_str, abs_edge
+
+
+def evaluate_bet_signal(
+    abs_edge: float, has_line: bool, mode_label: str
+) -> tuple[str, str, float]:
+    """
+    Classify a game's edge into a Bet Grade tier and compute Quarter-Kelly
+    unit sizing (where 1.00u = 1% of bankroll at standard -110 odds).
+    Returns (grade_label, unit_display_str, numeric_units).
+    """
+    if not has_line:
+        return "No Line", "—", 0.0
+
+    if "Box-Score" in mode_label:
+        pass_cut, lean_cut, play_max = 2.00, 3.00, 6.50
+        # Shrink uncalibrated raw box-score edge by 50% for realistic Kelly sizing
+        eff_edge = 0.50 * abs_edge
+    elif "Residual" in mode_label:
+        pass_cut, lean_cut, play_max = 1.00, 1.50, 3.50
+        eff_edge = abs_edge
+    else:
+        # Market Blend (75/25 Warmup) is already shrunk by 0.25x
+        pass_cut, lean_cut, play_max = 0.85, 1.25, 2.35
+        eff_edge = abs_edge
+
+    if abs_edge < pass_cut:
+        return "Pass", "0.00u", 0.0
+
+    if abs_edge > play_max:
+        return "Verify Injury", "0.00u (Verify)", 0.0
+
+    grade = "Lean" if abs_edge < lean_cut else "Play"
+
+    # Logistic approximation to Normal CDF with CBB margin sigma = 11.0 pts
+    z = eff_edge / 11.0
+    p_cover = float(1.0 / (1.0 + np.exp(-1.702 * z)))
+    payout_b = 100.0 / 110.0  # -110 odds
+    full_kelly_pct = (p_cover - (1.0 - p_cover) / payout_b) * 100.0
+    quarter_kelly_units = float(np.clip(0.25 * full_kelly_pct, 0.0, 3.00))
+
+    return grade, f"{quarter_kelly_units:.2f}u", quarter_kelly_units
 
 
 def predict_matchup_rows(
@@ -833,12 +874,15 @@ tab_slate, tab_matchup, tab_perf = st.tabs(
 # ---------------------------------------------------------------------------
 with tab_slate:
     today_et = datetime.now(ZoneInfo("America/New_York")).date()
-    col_date, col_bf = st.columns([2, 1])
+    col_date, col_bf, col_filt = st.columns([2, 1.5, 1.5])
     with col_date:
         slate_date = st.date_input("Slate Date (ET)", value=today_et)
     with col_bf:
         st.write("")
         backfill_odds = st.checkbox("Backfill final game closing lines", value=False)
+    with col_filt:
+        st.write("")
+        only_actionable = st.checkbox("Actionable edges only (hide Pass)", value=False)
 
     slate_games, espn_err = fetch_espn_scoreboard(
         slate_date, backfill_completed_odds=backfill_odds
@@ -892,9 +936,14 @@ with tab_slate:
                     use_market_prior=use_market_prior,
                 )
 
+            has_line = g["home_point"] is not None
             mkt_str, edge_str, abs_edge = format_market_and_edge(
                 home_name, away_name, pred_spread, g["home_point"]
             )
+            grade_label, unit_str, num_units = evaluate_bet_signal(
+                abs_edge=abs_edge, has_line=has_line, mode_label=mode_label
+            )
+
             fav_prob = home_prob if pred_spread >= 0 else (1.0 - home_prob)
             fav_name = home_name if pred_spread >= 0 else away_name
 
@@ -905,16 +954,37 @@ with tab_slate:
                     "Model Line": format_spread_text(home_name, away_name, pred_spread),
                     "ESPN Line": mkt_str,
                     "Value / Edge": edge_str,
+                    "Bet Grade": grade_label,
+                    "1/4 Kelly": unit_str,
                     "Win Prob": f"{fav_name} {fav_prob:.1%} ({prob_to_american_odds(fav_prob)})",
                     "Mode": mode_label,
                     "_abs_edge": abs_edge,
+                    "_units": num_units,
                 }
             )
 
         if rows:
             slate_df = pd.DataFrame(rows).sort_values("_abs_edge", ascending=False)
+
+            play_cnt = int((slate_df["Bet Grade"] == "Play").sum())
+            lean_cnt = int((slate_df["Bet Grade"] == "Lean").sum())
+            verify_cnt = int((slate_df["Bet Grade"] == "Verify Injury").sum())
+            total_units = float(slate_df["_units"].sum())
+
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric("Play Grade Games", play_cnt)
+            s2.metric("Lean Grade Games", lean_cnt)
+            s3.metric("Verify Injury Flags", verify_cnt)
+            s4.metric("Total 1/4 Kelly Exposure", f"{total_units:.2f}u")
+
+            display_df = (
+                slate_df[slate_df["Bet Grade"].isin(["Play", "Lean", "Verify Injury"])]
+                if only_actionable
+                else slate_df
+            )
+
             st.dataframe(
-                slate_df.drop(columns=["_abs_edge"]),
+                display_df.drop(columns=["_abs_edge", "_units"]),
                 use_container_width=True,
                 hide_index=True,
             )
@@ -960,8 +1030,11 @@ with tab_matchup:
             residual_bundle=residual_bundle,
             use_market_prior=use_market_prior,
         )
-        mkt_str, edge_str, _ = format_market_and_edge(
+        mkt_str, edge_str, sim_abs_edge = format_market_and_edge(
             home_sel, away_sel, final_sp, manual_hp
+        )
+        sim_grade, sim_units, _ = evaluate_bet_signal(
+            abs_edge=sim_abs_edge, has_line=(manual_hp is not None), mode_label=mode_lbl
         )
 
         k1, k2, k3, k4 = st.columns(4)
@@ -985,9 +1058,9 @@ with tab_matchup:
             )
         with k4:
             render_card(
-                "Market Edge",
-                html.escape(edge_str),
-                f"Market: {mkt_str} • {mode_lbl}",
+                "Market Edge & Signal",
+                html.escape(f"{edge_str} • {sim_grade}"),
+                f"Market: {mkt_str} • 1/4 Kelly: {sim_units} ({mode_lbl})",
             )
 
         st.subheader("Opponent-Adjusted Four Factors & Efficiency")
