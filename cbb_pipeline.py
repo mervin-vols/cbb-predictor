@@ -50,9 +50,95 @@ LEAGUE_AVG_EFF = 105.5
 LEAGUE_AVG_3PT = 0.340
 LEAGUE_AVG_FT = 0.715
 LEAGUE_AVG_FF = np.array([0.500, 0.180, 0.285, 0.320], dtype=float)  # 2P%, TOV%, OREB%, FTR
-HCA_EFF_HALF = 1.6  # ~3.2 pts/100 possessions total home-court advantage
-BLOWOUT_CAP = 22.0
+HCA_EFF_HALF = 2.35  # ~4.70 pts/100 possessions (~3.2 game pts) total home-court advantage
+BLOWOUT_CAP = 34.0
 RESIDUAL_CAP = 18.0
+OFFSEASON_CARRYOVER = 0.45
+
+
+class CalibratedMarginModel:
+    """
+    Wraps a RidgeCV margin pipeline and applies an out-of-sample variance-rescaling
+    multiplier so predicted spreads match true game-margin dispersion instead of
+    shrinking toward zero (which otherwise creates systematic underdog bias).
+    """
+
+    def __init__(self, pipeline: Pipeline, scale_factor: float = 1.0):
+        self.pipeline = pipeline
+        self.scale_factor = float(scale_factor)
+        if hasattr(pipeline, "feature_names_in_"):
+            self.feature_names_in_ = pipeline.feature_names_in_
+
+    @property
+    def alpha_(self) -> float:
+        return float(self.pipeline.named_steps["ridge"].alpha_)
+
+    def predict(self, X) -> np.ndarray:
+        raw_pred = np.asarray(self.pipeline.predict(X), dtype=float)
+        return raw_pred * self.scale_factor
+
+
+def fit_calibrated_margin_model(
+    train_df: pd.DataFrame,
+    feature_cols: list[str],
+    alphas: np.ndarray | None = None,
+) -> CalibratedMarginModel:
+    """
+    Fit a StandardScaler + RidgeCV pipeline and calibrate spread dispersion
+    using chronological out-of-season predictions so favorites and underdogs are
+    projected with realistic margin variance.
+    """
+    if alphas is None:
+        alphas = np.logspace(0.5, 3.0, 25)
+
+    w_full = compute_sample_weights(train_df)
+    full_pipe = Pipeline(
+        [("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=alphas))]
+    )
+    full_pipe.fit(
+        train_df[feature_cols], train_df["point_margin"], ridge__sample_weight=w_full
+    )
+
+    seasons = sorted(train_df["season"].dropna().unique().tolist())
+    oof_preds: list[np.ndarray] = []
+    oof_actuals: list[np.ndarray] = []
+
+    if len(seasons) >= 2:
+        for val_s in seasons[1:]:
+            tr_sub = train_df[train_df["season"] < val_s]
+            va_sub = train_df[train_df["season"] == val_s]
+            if len(tr_sub) < 100 or len(va_sub) < 50:
+                continue
+            w_sub = compute_sample_weights(tr_sub)
+            sub_pipe = Pipeline(
+                [("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=alphas))]
+            )
+            sub_pipe.fit(
+                tr_sub[feature_cols], tr_sub["point_margin"], ridge__sample_weight=w_sub
+            )
+            oof_preds.append(
+                np.asarray(sub_pipe.predict(va_sub[feature_cols]), dtype=float)
+            )
+            oof_actuals.append(va_sub["point_margin"].to_numpy(dtype=float, copy=True))
+
+    if oof_preds:
+        all_p = np.concatenate(oof_preds)
+        all_y = np.concatenate(oof_actuals)
+        pred_std = float(np.std(all_p))
+        actual_std = float(np.std(all_y))
+        scale_factor = (
+            float(np.clip(actual_std / pred_std, 1.0, 1.75)) if pred_std > 1e-6 else 1.0
+        )
+    else:
+        in_p = np.asarray(full_pipe.predict(train_df[feature_cols]), dtype=float)
+        in_y = train_df["point_margin"].to_numpy(dtype=float, copy=True)
+        pred_std = float(np.std(in_p))
+        actual_std = float(np.std(in_y))
+        scale_factor = (
+            float(np.clip(actual_std / pred_std, 1.0, 1.75)) if pred_std > 1e-6 else 1.0
+        )
+
+    return CalibratedMarginModel(pipeline=full_pipe, scale_factor=scale_factor)
 
 
 def _ensure_writable_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -336,7 +422,7 @@ def _compute_season_opponent_adjusted_eff(
     """
     Compute strictly leak-free, day-by-day iterative opponent-adjusted offensive
     and defensive efficiency AND opponent-adjusted Four Factors (2P%, TOV%, OREB%, FTR)
-    blended with decaying transfer-adjusted preseason priors.
+    blended with decaying preseason priors.
     """
     s_df = _ensure_writable_df(
         season_df.sort_values(["game_date", "game_id", "team_id"]).reset_index(drop=True)
@@ -490,18 +576,19 @@ def _compute_season_opponent_adjusted_eff(
     end_off_ff_map = {int(teams[i]): final_off_ff[i].copy() for i in range(n_teams)}
     end_def_ff_map = {int(teams[i]): final_def_ff[i].copy() for i in range(n_teams)}
 
-    # Lower offseason prior carryover (30%) for transfer-portal roster turnover
+    carry = OFFSEASON_CARRYOVER
+    revert = 1.0 - carry
     next_prior_off = {
-        tid: 0.30 * val + 0.70 * league_eff for tid, val in end_off_map.items()
+        tid: carry * val + revert * league_eff for tid, val in end_off_map.items()
     }
     next_prior_def = {
-        tid: 0.30 * val + 0.70 * league_eff for tid, val in end_def_map.items()
+        tid: carry * val + revert * league_eff for tid, val in end_def_map.items()
     }
     next_prior_off_ff = {
-        tid: 0.30 * val + 0.70 * league_ff for tid, val in end_off_ff_map.items()
+        tid: carry * val + revert * league_ff for tid, val in end_off_ff_map.items()
     }
     next_prior_def_ff = {
-        tid: 0.30 * val + 0.70 * league_ff for tid, val in end_def_ff_map.items()
+        tid: carry * val + revert * league_ff for tid, val in end_def_ff_map.items()
     }
 
     cur_adj_off = s_df["team_id"].map(end_off_map).to_numpy(dtype=float, copy=True)
@@ -836,7 +923,7 @@ def build_matchups_with_elo(rolled: pd.DataFrame) -> tuple[pd.DataFrame, dict[in
     for i, row in merged.iterrows():
         s = int(row["season"])
         if last_season is not None and s != last_season:
-            elos = {tid: 0.70 * r + 0.30 * 1500.0 for tid, r in elos.items()}
+            elos = {tid: 0.75 * r + 0.25 * 1500.0 for tid, r in elos.items()}
         last_season = s
 
         hid = int(row["team_id_home"])
@@ -848,7 +935,7 @@ def build_matchups_with_elo(rolled: pd.DataFrame) -> tuple[pd.DataFrame, dict[in
         away_elo_pre[i] = a_elo
 
         neutral = bool(row["neutral_site_home"])
-        hca_elo = 0.0 if neutral else 65.0
+        hca_elo = 0.0 if neutral else 75.0
         exp_home = 1.0 / (1.0 + 10.0 ** ((a_elo - (h_elo + hca_elo)) / 400.0))
 
         margin = float(row["pts_home"] - row["pts_away"])
