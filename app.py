@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from sklearn.linear_model import LogisticRegression, RidgeCV
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
     brier_score_loss,
@@ -25,6 +25,7 @@ from cbb_pipeline import (
     FEATURES,
     LEAGUE_AVG_FT,
     SDV_MBB_REPOS,
+    CalibratedMarginModel,
     _build_http_session,
     _ensure_writable_df,
     _fetch_release_asset_map,
@@ -36,6 +37,7 @@ from cbb_pipeline import (
     compute_days_rest,
     compute_sample_weights,
     engineer_team_rolling_features,
+    fit_calibrated_margin_model,
     load_closing_spreads_archive,
     load_seasons,
     predict_with_market_prior,
@@ -392,7 +394,10 @@ def fetch_espn_scoreboard(
     return games_out, err
 
 
-@st.cache_resource(ttl=CACHE_TTL, show_spinner="Engineering opponent-adjusted features & tuning RidgeCV...")
+@st.cache_resource(
+    ttl=CACHE_TTL,
+    show_spinner="Engineering opponent-adjusted features & calibrating RidgeCV...",
+)
 def build_pipeline_artifacts(
     seasons: tuple[int, ...],
     test_season: int,
@@ -402,6 +407,7 @@ def build_pipeline_artifacts(
     include_live_season_in_fit: bool,
     archive_count: int = 0,
     feature_schema: tuple[str, ...] = tuple(FEATURES),
+    calibration_version: str = "v2_rescaled",
 ):
     feat_cols = list(feature_schema)
     raw = _ensure_writable_df(get_raw_data(seasons))
@@ -421,12 +427,10 @@ def build_pipeline_artifacts(
     test = clean[clean["season"] == eval_season]
 
     w_eval = compute_sample_weights(train)
-    eval_margin = Pipeline([("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=RIDGE_ALPHAS))])
+    eval_margin = fit_calibrated_margin_model(train, feat_cols, alphas=RIDGE_ALPHAS)
     eval_win = Pipeline(
         [("scaler", StandardScaler()), ("logreg", LogisticRegression(C=0.25, max_iter=1000))]
     )
-
-    eval_margin.fit(train[feat_cols], train["point_margin"], ridge__sample_weight=w_eval)
     eval_win.fit(train[feat_cols], train["home_win"], logreg__sample_weight=w_eval)
 
     pred_margin = eval_margin.predict(test[feat_cols])
@@ -443,18 +447,19 @@ def build_pipeline_artifacts(
         "accuracy": accuracy_score(test["home_win"], pred_prob >= 0.5),
         "brier": brier_score_loss(test["home_win"], pred_prob),
         "log_loss": log_loss(test["home_win"], pred_prob),
-        "best_alpha": float(eval_margin.named_steps["ridge"].alpha_),
+        "best_alpha": eval_margin.alpha_,
+        "scale_factor": eval_margin.scale_factor,
     }
 
     live_train = clean if include_live_season_in_fit else clean[clean["season"] <= eval_season]
     w_live = compute_sample_weights(live_train)
-    margin_model = Pipeline([("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=RIDGE_ALPHAS))])
+    margin_model = fit_calibrated_margin_model(live_train, feat_cols, alphas=RIDGE_ALPHAS)
     win_model = Pipeline(
         [("scaler", StandardScaler()), ("logreg", LogisticRegression(C=0.25, max_iter=1000))]
     )
-    margin_model.fit(live_train[feat_cols], live_train["point_margin"], ridge__sample_weight=w_live)
     win_model.fit(live_train[feat_cols], live_train["home_win"], logreg__sample_weight=w_live)
-    metrics["live_best_alpha"] = float(margin_model.named_steps["ridge"].alpha_)
+    metrics["live_best_alpha"] = margin_model.alpha_
+    metrics["live_scale_factor"] = margin_model.scale_factor
     metrics["live_train_games"] = len(live_train)
 
     spreads_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
@@ -484,6 +489,7 @@ def build_out_of_sample_lookup(
     use_market_prior: bool = True,
     archive_count: int = 0,
     feature_schema: tuple[str, ...] = tuple(FEATURES),
+    calibration_version: str = "v2_rescaled",
 ) -> dict[str, dict]:
     """
     Train strictly on seasons < `track_season` and pre-compute leak-free
@@ -504,11 +510,10 @@ def build_out_of_sample_lookup(
         return {}
 
     w_oos = compute_sample_weights(train)
-    oos_margin = Pipeline([("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=RIDGE_ALPHAS))])
+    oos_margin = fit_calibrated_margin_model(train, feat_cols, alphas=RIDGE_ALPHAS)
     oos_win = Pipeline(
         [("scaler", StandardScaler()), ("logreg", LogisticRegression(C=0.25, max_iter=1000))]
     )
-    oos_margin.fit(train[feat_cols], train["point_margin"], ridge__sample_weight=w_oos)
     oos_win.fit(train[feat_cols], train["home_win"], logreg__sample_weight=w_oos)
 
     spreads_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
@@ -612,27 +617,50 @@ def format_market_and_edge(
 
 
 def evaluate_bet_signal(
-    abs_edge: float, has_line: bool, mode_label: str
+    abs_edge: float,
+    has_line: bool,
+    mode_label: str,
+    home_point: float | None = None,
+    pred_spread: float | None = None,
 ) -> tuple[str, str, float]:
     """
     Classify a game's edge into a Bet Grade tier and compute Quarter-Kelly
-    unit sizing (where 1.00u = 1% of bankroll at standard -110 odds).
+    unit sizing (where 1.00u = 1% of bankroll at standard -110 odds), with
+    stricter thresholds and unit caps when backing double-digit underdogs.
     Returns (grade_label, unit_display_str, numeric_units).
     """
     if not has_line:
         return "No Line", "—", 0.0
 
-    if "Box-Score" in mode_label:
-        pass_cut, lean_cut, play_max = 2.00, 3.00, 6.50
-        # Shrink uncalibrated raw box-score edge by 50% for realistic Kelly sizing
-        eff_edge = 0.50 * abs_edge
-    elif "Residual" in mode_label:
-        pass_cut, lean_cut, play_max = 1.00, 1.50, 3.50
+    is_box_only = "Box-Score" in mode_label
+    is_residual = "Residual" in mode_label
+
+    if is_box_only:
+        pass_cut, lean_cut, play_max = 2.25, 3.25, 7.00
+        eff_edge = 0.55 * abs_edge
+    elif is_residual:
+        pass_cut, lean_cut, play_max = 1.00, 1.50, 3.75
         eff_edge = abs_edge
     else:
-        # Market Blend (75/25 Warmup) is already shrunk by 0.25x
-        pass_cut, lean_cut, play_max = 0.85, 1.25, 2.35
+        # Market Blend (75/25 Warmup) is scaled by 0.25x
+        pass_cut, lean_cut, play_max = 0.90, 1.30, 2.50
         eff_edge = abs_edge
+
+    # Big-spread underdog guard: require extra edge and cap stake when fading 10+ pt favorites
+    is_big_underdog_play = False
+    abs_mkt = abs(float(home_point)) if home_point is not None else 0.0
+    if home_point is not None and pred_spread is not None and abs_mkt >= 10.0:
+        vegas_home_margin = -float(home_point)
+        # Backing away underdog when home is favored, or home underdog when away is favored
+        if (home_point < 0 and pred_spread < vegas_home_margin) or (
+            home_point > 0 and pred_spread > vegas_home_margin
+        ):
+            is_big_underdog_play = True
+            excess_spread = abs_mkt - 10.0
+            surcharge_rate = 0.12 if is_box_only else 0.045
+            surcharge = surcharge_rate * excess_spread
+            pass_cut += surcharge
+            lean_cut += surcharge
 
     if abs_edge < pass_cut:
         return "Pass", "0.00u", 0.0
@@ -647,7 +675,12 @@ def evaluate_bet_signal(
     p_cover = float(1.0 / (1.0 + np.exp(-1.702 * z)))
     payout_b = 100.0 / 110.0  # -110 odds
     full_kelly_pct = (p_cover - (1.0 - p_cover) / payout_b) * 100.0
-    quarter_kelly_units = float(np.clip(0.25 * full_kelly_pct, 0.0, 3.00))
+
+    max_units = 3.00
+    if is_big_underdog_play:
+        max_units = 1.00 if abs_mkt >= 16.0 else 1.25
+
+    quarter_kelly_units = float(np.clip(0.25 * full_kelly_pct, 0.0, max_units))
 
     return grade, f"{quarter_kelly_units:.2f}u", quarter_kelly_units
 
@@ -655,7 +688,7 @@ def evaluate_bet_signal(
 def predict_matchup_rows(
     h_row: pd.Series,
     a_row: pd.Series,
-    margin_model: Pipeline,
+    margin_model: CalibratedMarginModel | Pipeline,
     win_model: Pipeline,
     neutral_site: bool,
     game_date=None,
@@ -862,7 +895,8 @@ team_by_name = {
 st.caption(
     f"Box-score data through **{latest_date.strftime('%Y-%m-%d') if pd.notna(latest_date) else 'N/A'}** "
     f"• Holdout ({metrics['eval_season']}) MAE: **{metrics['mae']:.2f} pts** "
-    f"• Win Acc: **{metrics['accuracy']:.1%}**"
+    f"• Win Acc: **{metrics['accuracy']:.1%}** "
+    f"• Dispersion Scale: **{metrics['live_scale_factor']:.2f}x**"
 )
 
 tab_slate, tab_matchup, tab_perf = st.tabs(
@@ -941,7 +975,11 @@ with tab_slate:
                 home_name, away_name, pred_spread, g["home_point"]
             )
             grade_label, unit_str, num_units = evaluate_bet_signal(
-                abs_edge=abs_edge, has_line=has_line, mode_label=mode_label
+                abs_edge=abs_edge,
+                has_line=has_line,
+                mode_label=mode_label,
+                home_point=g["home_point"],
+                pred_spread=pred_spread,
             )
 
             fav_prob = home_prob if pred_spread >= 0 else (1.0 - home_prob)
@@ -1034,7 +1072,11 @@ with tab_matchup:
             home_sel, away_sel, final_sp, manual_hp
         )
         sim_grade, sim_units, _ = evaluate_bet_signal(
-            abs_edge=sim_abs_edge, has_line=(manual_hp is not None), mode_label=mode_lbl
+            abs_edge=sim_abs_edge,
+            has_line=(manual_hp is not None),
+            mode_label=mode_lbl,
+            home_point=manual_hp,
+            pred_spread=final_sp,
         )
 
         k1, k2, k3, k4 = st.columns(4)
@@ -1086,13 +1128,13 @@ with tab_perf:
         )
     with m3:
         render_card(
-            "Log Loss",
+            "Log Loss & Dispersion",
             f"{metrics['log_loss']:.4f}",
-            f"Ridge Alpha: {metrics['best_alpha']:.1f}",
+            f"Alpha: {metrics['best_alpha']:.1f} • Scale: {metrics['scale_factor']:.2f}x",
         )
     with m4:
         render_card(
             "Live Training Pool",
             f"{metrics['live_train_games']:,} games",
-            f"Live Alpha: {metrics['live_best_alpha']:.1f}",
+            f"Live Alpha: {metrics['live_best_alpha']:.1f} • Scale: {metrics['live_scale_factor']:.2f}x",
         )
