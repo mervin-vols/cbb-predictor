@@ -58,9 +58,9 @@ OFFSEASON_CARRYOVER = 0.45
 
 class CalibratedMarginModel:
     """
-    Wraps a RidgeCV margin pipeline and applies an out-of-sample variance-rescaling
-    multiplier so predicted spreads match true game-margin dispersion instead of
-    shrinking toward zero (which otherwise creates systematic underdog bias).
+    Wraps a RidgeCV margin pipeline and applies an out-of-sample slope-calibration
+    multiplier Cov(y, y_hat) / Var(y_hat) so Ridge shrinkage is removed without
+    over-inflating spreads toward raw game-outcome standard deviation.
     """
 
     def __init__(self, pipeline: Pipeline, scale_factor: float = 1.0):
@@ -84,9 +84,9 @@ def fit_calibrated_margin_model(
     alphas: np.ndarray | None = None,
 ) -> CalibratedMarginModel:
     """
-    Fit a StandardScaler + RidgeCV pipeline and calibrate spread dispersion
-    using chronological out-of-season predictions so favorites and underdogs are
-    projected with realistic margin variance.
+    Fit a StandardScaler + RidgeCV pipeline and remove Ridge shrinkage using
+    chronological out-of-season slope calibration Cov(y, y_hat) / Var(y_hat),
+    which preserves conditional-expectation calibration without over-inflating favorites.
     """
     if alphas is None:
         alphas = np.logspace(0.5, 3.0, 25)
@@ -124,19 +124,12 @@ def fit_calibrated_margin_model(
     if oof_preds:
         all_p = np.concatenate(oof_preds)
         all_y = np.concatenate(oof_actuals)
-        pred_std = float(np.std(all_p))
-        actual_std = float(np.std(all_y))
-        scale_factor = (
-            float(np.clip(actual_std / pred_std, 1.0, 1.75)) if pred_std > 1e-6 else 1.0
-        )
+        var_p = float(np.var(all_p))
+        cov_py = float(np.mean((all_p - np.mean(all_p)) * (all_y - np.mean(all_y))))
+        slope = (cov_py / var_p) if var_p > 1e-6 else 1.0
+        scale_factor = float(np.clip(slope, 1.0, 1.15))
     else:
-        in_p = np.asarray(full_pipe.predict(train_df[feature_cols]), dtype=float)
-        in_y = train_df["point_margin"].to_numpy(dtype=float, copy=True)
-        pred_std = float(np.std(in_p))
-        actual_std = float(np.std(in_y))
-        scale_factor = (
-            float(np.clip(actual_std / pred_std, 1.0, 1.75)) if pred_std > 1e-6 else 1.0
-        )
+        scale_factor = 1.05
 
     return CalibratedMarginModel(pipeline=full_pipe, scale_factor=scale_factor)
 
