@@ -2,7 +2,7 @@ import html
 import io
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -56,8 +56,41 @@ CORE_ODDS_URL = (
 )
 ODDS_CACHE_PATH = Path("espn_odds_snapshot.json")
 CLOSING_ARCHIVE_PATH = Path("espn_closing_spreads.csv")
+TRACKER_LOG_PATH = Path("daily_tracker_log.csv")
 RIDGE_ALPHAS = np.logspace(0.5, 3.0, 25)
 CACHE_TTL = 21600
+
+TRACKER_COLS = [
+    "date",
+    "game_id",
+    "matchup",
+    "home_name",
+    "away_name",
+    "neutral_site",
+    "state",
+    "status_display",
+    "pred_spread",
+    "home_point",
+    "model_line",
+    "espn_line",
+    "value_edge",
+    "abs_edge",
+    "bet_grade",
+    "units_risked",
+    "home_win_prob",
+    "mode",
+    "su_pick",
+    "ats_pick",
+    "home_score",
+    "away_score",
+    "final_score",
+    "su_result",
+    "ats_result",
+    "cover_margin",
+    "net_units",
+    "locked_pregame",
+    "updated_at",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +440,7 @@ def build_pipeline_artifacts(
     include_live_season_in_fit: bool,
     archive_count: int = 0,
     feature_schema: tuple[str, ...] = tuple(FEATURES),
-    calibration_version: str = "v2_rescaled",
+    calibration_version: str = "v3_oof_slope",
 ):
     feat_cols = list(feature_schema)
     raw = _ensure_writable_df(get_raw_data(seasons))
@@ -489,7 +522,7 @@ def build_out_of_sample_lookup(
     use_market_prior: bool = True,
     archive_count: int = 0,
     feature_schema: tuple[str, ...] = tuple(FEATURES),
-    calibration_version: str = "v2_rescaled",
+    calibration_version: str = "v3_oof_slope",
 ) -> dict[str, dict]:
     """
     Train strictly on seasons < `track_season` and pre-compute leak-free
@@ -566,7 +599,7 @@ def build_out_of_sample_lookup(
 
 
 # ---------------------------------------------------------------------------
-# Prediction, Market Edge, Bet Grading & UI Helpers
+# Prediction, Market Edge, Bet Grading & Daily Tracker Helpers
 # ---------------------------------------------------------------------------
 def prob_to_american_odds(prob: float) -> str:
     p = min(max(prob, 0.001), 0.999)
@@ -589,7 +622,7 @@ def format_market_and_edge(
     Format ESPN's current spread and compute the model's edge against it.
     Returns (current_spread_str, edge_label_str, abs_edge_pts).
     """
-    if home_pt is None:
+    if home_pt is None or pd.isna(home_pt):
         return "—", "—", 0.0
 
     if abs(home_pt) < 0.05:
@@ -626,7 +659,8 @@ def evaluate_bet_signal(
     """
     Classify a game's edge into a Bet Grade tier and compute Quarter-Kelly
     unit sizing (where 1.00u = 1% of bankroll at standard -110 odds), with
-    stricter thresholds and unit caps when backing double-digit underdogs.
+    symmetric edge surcharges and stake caps on double-digit spreads (both
+    big favorites and big underdogs).
     Returns (grade_label, unit_display_str, numeric_units).
     """
     if not has_line:
@@ -646,16 +680,14 @@ def evaluate_bet_signal(
         pass_cut, lean_cut, play_max = 0.90, 1.30, 2.50
         eff_edge = abs_edge
 
-    # Big-spread underdog guard: require extra edge and cap stake when fading 10+ pt favorites
-    is_big_underdog_play = False
-    abs_mkt = abs(float(home_point)) if home_point is not None else 0.0
-    if home_point is not None and pred_spread is not None and abs_mkt >= 10.0:
+    # Symmetric big-spread guard: tighten cutoffs and cap stakes on 10+ pt spreads
+    # whether backing the big favorite (blowout/garbage-time risk) or big underdog (talent mismatch)
+    is_big_spread_play = False
+    abs_mkt = abs(float(home_point)) if home_point is not None and pd.notna(home_point) else 0.0
+    if home_point is not None and pd.notna(home_point) and pred_spread is not None and abs_mkt >= 10.0:
         vegas_home_margin = -float(home_point)
-        # Backing away underdog when home is favored, or home underdog when away is favored
-        if (home_point < 0 and pred_spread < vegas_home_margin) or (
-            home_point > 0 and pred_spread > vegas_home_margin
-        ):
-            is_big_underdog_play = True
+        if abs(float(pred_spread) - vegas_home_margin) >= 0.1:
+            is_big_spread_play = True
             excess_spread = abs_mkt - 10.0
             surcharge_rate = 0.12 if is_box_only else 0.045
             surcharge = surcharge_rate * excess_spread
@@ -677,12 +709,260 @@ def evaluate_bet_signal(
     full_kelly_pct = (p_cover - (1.0 - p_cover) / payout_b) * 100.0
 
     max_units = 3.00
-    if is_big_underdog_play:
+    if is_big_spread_play:
         max_units = 1.00 if abs_mkt >= 16.0 else 1.25
 
     quarter_kelly_units = float(np.clip(0.25 * full_kelly_pct, 0.0, max_units))
 
     return grade, f"{quarter_kelly_units:.2f}u", quarter_kelly_units
+
+
+def _load_tracker_log() -> pd.DataFrame:
+    """Load the persistent daily bet & result tracker CSV."""
+    if not TRACKER_LOG_PATH.exists():
+        return pd.DataFrame(columns=TRACKER_COLS)
+    try:
+        df = pd.read_csv(TRACKER_LOG_PATH, dtype={"date": str, "game_id": str})
+        for col in TRACKER_COLS:
+            if col not in df.columns:
+                df[col] = np.nan
+        df["game_id"] = df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+        df["date"] = df["date"].astype(str).str.strip()
+        for num_col in ["pred_spread", "home_point", "abs_edge", "units_risked", "home_win_prob", "cover_margin", "net_units"]:
+            df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
+        df["locked_pregame"] = df["locked_pregame"].fillna(False).astype(bool)
+        return df[TRACKER_COLS].drop_duplicates(subset=["date", "game_id"], keep="last").reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame(columns=TRACKER_COLS)
+
+
+def _save_tracker_log(df: pd.DataFrame) -> None:
+    """Save the deduplicated daily tracker ledger to disk."""
+    try:
+        out = df[TRACKER_COLS].drop_duplicates(subset=["date", "game_id"], keep="last").copy()
+        out = out.sort_values(["date", "abs_edge"], ascending=[False, False]).reset_index(drop=True)
+        out.to_csv(TRACKER_LOG_PATH, index=False)
+    except Exception:
+        pass
+
+
+def _build_tracker_row(
+    slate_date_str: str,
+    game_dict: dict,
+    home_name: str,
+    away_name: str,
+    pred_spread: float,
+    home_point: float | None,
+    home_prob: float,
+    mode_label: str,
+    existing_row: dict | None = None,
+) -> dict:
+    """
+    Construct or settle a daily tracker row. If a pre-game projection was already
+    locked before tip-off, preserve its pre-tip line/edge/units while settling final scores.
+    """
+    use_locked = (
+        existing_row is not None
+        and bool(existing_row.get("locked_pregame", False))
+        and pd.notna(existing_row.get("pred_spread"))
+    )
+
+    if use_locked:
+        eff_pred_spread = float(existing_row["pred_spread"])
+        eff_home_point = (
+            float(existing_row["home_point"])
+            if pd.notna(existing_row.get("home_point"))
+            else home_point
+        )
+        eff_home_prob = (
+            float(existing_row["home_win_prob"])
+            if pd.notna(existing_row.get("home_win_prob"))
+            else home_prob
+        )
+        eff_mode = str(existing_row.get("mode") or mode_label)
+    else:
+        eff_pred_spread = float(pred_spread)
+        eff_home_point = float(home_point) if home_point is not None and pd.notna(home_point) else None
+        eff_home_prob = float(home_prob)
+        eff_mode = mode_label
+
+    has_line = eff_home_point is not None and pd.notna(eff_home_point)
+    mkt_str, edge_str, abs_edge = format_market_and_edge(
+        home_name, away_name, eff_pred_spread, eff_home_point
+    )
+    grade_label, _, num_units = evaluate_bet_signal(
+        abs_edge=abs_edge,
+        has_line=has_line,
+        mode_label=eff_mode,
+        home_point=eff_home_point,
+        pred_spread=eff_pred_spread,
+    )
+
+    su_pick = home_name if eff_pred_spread >= 0 else away_name
+
+    ats_pick = "—"
+    model_cover_edge = 0.0
+    if has_line:
+        model_cover_edge = eff_pred_spread + float(eff_home_point)
+        if abs(model_cover_edge) < 0.05:
+            ats_pick = "No Edge"
+        elif model_cover_edge > 0:
+            sign = "+" if eff_home_point > 0 else ""
+            ats_pick = f"{home_name} {sign}{eff_home_point:.1f}"
+        else:
+            away_pt = -float(eff_home_point)
+            sign = "+" if away_pt > 0 else ""
+            ats_pick = f"{away_name} {sign}{away_pt:.1f}"
+
+    state = game_dict.get("state", "pre")
+    h_score = game_dict.get("home_score")
+    a_score = game_dict.get("away_score")
+
+    final_score = "—"
+    su_result = "Pending"
+    ats_result = "Pending" if has_line else "No Line"
+    cover_margin = np.nan
+    net_units = 0.0
+
+    if state == "post" and h_score is not None and a_score is not None:
+        h_sc = int(h_score)
+        a_sc = int(a_score)
+        final_score = f"{away_name} {a_sc} - {home_name} {h_sc}"
+        actual_margin = float(h_sc - a_sc)
+
+        if actual_margin == 0:
+            su_result = "Tie"
+        elif (eff_pred_spread >= 0 and actual_margin > 0) or (eff_pred_spread < 0 and actual_margin < 0):
+            su_result = "Win"
+        else:
+            su_result = "Loss"
+
+        if has_line:
+            cover_margin = actual_margin + float(eff_home_point)
+            if abs(model_cover_edge) < 0.05:
+                ats_result = "No Edge"
+            elif abs(cover_margin) < 1e-6:
+                ats_result = "Push"
+                net_units = 0.0
+            elif (model_cover_edge > 0 and cover_margin > 0) or (
+                model_cover_edge < 0 and cover_margin < 0
+            ):
+                ats_result = "Win"
+                net_units = float(num_units * (100.0 / 110.0))
+            else:
+                ats_result = "Loss"
+                net_units = float(-num_units)
+
+    locked_flag = bool(use_locked or (state == "pre" and has_line))
+
+    return {
+        "date": slate_date_str,
+        "game_id": str(game_dict["game_id"]),
+        "matchup": f"{away_name} @ {home_name}" + (" (N)" if game_dict.get("neutral_site") else ""),
+        "home_name": home_name,
+        "away_name": away_name,
+        "neutral_site": bool(game_dict.get("neutral_site", False)),
+        "state": state,
+        "status_display": game_dict.get("status_display", ""),
+        "pred_spread": eff_pred_spread,
+        "home_point": eff_home_point if has_line else np.nan,
+        "model_line": format_spread_text(home_name, away_name, eff_pred_spread),
+        "espn_line": mkt_str,
+        "value_edge": edge_str,
+        "abs_edge": abs_edge,
+        "bet_grade": grade_label,
+        "units_risked": float(num_units),
+        "home_win_prob": eff_home_prob,
+        "mode": eff_mode,
+        "su_pick": su_pick,
+        "ats_pick": ats_pick,
+        "home_score": h_sc if (state == "post" and h_score is not None) else np.nan,
+        "away_score": a_sc if (state == "post" and a_score is not None) else np.nan,
+        "final_score": final_score,
+        "su_result": su_result,
+        "ats_result": ats_result,
+        "cover_margin": cover_margin,
+        "net_units": net_units,
+        "locked_pregame": locked_flag,
+        "updated_at": datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET"),
+    }
+
+
+def _sync_games_to_tracker(
+    target_date: date,
+    slate_games: list[dict],
+    team_by_id: dict[int, pd.Series],
+    oos_lookup: dict[str, dict],
+    margin_model: CalibratedMarginModel | Pipeline,
+    win_model: Pipeline,
+    residual_bundle: dict | None,
+    use_market_prior: bool,
+) -> pd.DataFrame:
+    """
+    Upsert all matched games for `target_date` into `daily_tracker_log.csv` and
+    return the updated tracker DataFrame.
+    """
+    log_df = _load_tracker_log()
+    date_str = target_date.isoformat()
+
+    existing_map: dict[str, dict] = {}
+    if not log_df.empty:
+        sub = log_df[log_df["date"] == date_str]
+        for _, r in sub.iterrows():
+            existing_map[str(r["game_id"])] = r.to_dict()
+
+    new_rows: list[dict] = []
+    for g in slate_games:
+        h_row = team_by_id.get(g["home_id"])
+        a_row = team_by_id.get(g["away_id"])
+        if h_row is None or a_row is None:
+            continue
+
+        home_name = h_row["team_name"]
+        away_name = a_row["team_name"]
+        gid = str(g["game_id"])
+
+        if g["state"] == "post" and gid in oos_lookup:
+            oos = oos_lookup[gid]
+            pred_spread = oos["pred_margin"]
+            home_prob = oos["pred_home_prob"]
+            mode_label = f"OOS ({oos['pred_mode']})"
+        else:
+            pred_spread, _, home_prob, mode_label = predict_matchup_rows(
+                h_row=h_row,
+                a_row=a_row,
+                margin_model=margin_model,
+                win_model=win_model,
+                neutral_site=g["neutral_site"],
+                game_date=target_date,
+                home_point=g["home_point"],
+                residual_bundle=residual_bundle,
+                use_market_prior=use_market_prior,
+            )
+
+        row_dict = _build_tracker_row(
+            slate_date_str=date_str,
+            game_dict=g,
+            home_name=home_name,
+            away_name=away_name,
+            pred_spread=pred_spread,
+            home_point=g["home_point"],
+            home_prob=home_prob,
+            mode_label=mode_label,
+            existing_row=existing_map.get(gid),
+        )
+        new_rows.append(row_dict)
+
+    if new_rows:
+        new_df = pd.DataFrame(new_rows)
+        if log_df.empty:
+            combined = new_df[TRACKER_COLS]
+        else:
+            combined = pd.concat([log_df, new_df[TRACKER_COLS]], ignore_index=True)
+        _save_tracker_log(combined)
+        return _load_tracker_log()
+
+    return log_df
 
 
 def predict_matchup_rows(
@@ -710,11 +990,11 @@ def predict_matchup_rows(
     X_win = pd.DataFrame([{c: feat_dict.get(c, 0.0) for c in win_cols}])[win_cols]
     box_win_prob = float(win_model.predict_proba(X_win)[0, 1])
 
-    if use_market_prior and home_point is not None:
+    if use_market_prior and home_point is not None and pd.notna(home_point):
         final_spread, mode_label = predict_with_market_prior(
             feat_dict=feat_dict,
             raw_margin_pred=raw_spread,
-            home_point=home_point,
+            home_point=float(home_point),
             residual_bundle=residual_bundle,
         )
         home_win_prob = float(1.0 / (1.0 + np.exp(-final_spread / 6.75)))
@@ -896,18 +1176,24 @@ st.caption(
     f"Box-score data through **{latest_date.strftime('%Y-%m-%d') if pd.notna(latest_date) else 'N/A'}** "
     f"• Holdout ({metrics['eval_season']}) MAE: **{metrics['mae']:.2f} pts** "
     f"• Win Acc: **{metrics['accuracy']:.1%}** "
-    f"• Dispersion Scale: **{metrics['live_scale_factor']:.2f}x**"
+    f"• OOF Slope Scale: **{metrics['live_scale_factor']:.2f}x**"
 )
 
-tab_slate, tab_matchup, tab_perf = st.tabs(
-    ["Today's Slate & Live Lines", "Custom Matchup Simulator", "Model Performance"]
+tab_slate, tab_tracker, tab_matchup, tab_perf = st.tabs(
+    [
+        "Today's Slate & Live Lines",
+        "Daily Tracker & Results",
+        "Custom Matchup Simulator",
+        "Model Performance",
+    ]
 )
+
+today_et = datetime.now(ZoneInfo("America/New_York")).date()
 
 # ---------------------------------------------------------------------------
 # Tab 1: Daily ESPN Slate & Projections
 # ---------------------------------------------------------------------------
 with tab_slate:
-    today_et = datetime.now(ZoneInfo("America/New_York")).date()
     col_date, col_bf, col_filt = st.columns([2, 1.5, 1.5])
     with col_date:
         slate_date = st.date_input("Slate Date (ET)", value=today_et)
@@ -940,6 +1226,18 @@ with tab_slate:
             )
             if slate_date < today_et
             else {}
+        )
+
+        # Automatically lock pre-game lines & settle finished games in daily_tracker_log.csv
+        _sync_games_to_tracker(
+            target_date=slate_date,
+            slate_games=slate_games,
+            team_by_id=team_by_id,
+            oos_lookup=oos_lookup,
+            margin_model=margin_model,
+            win_model=win_model,
+            residual_bundle=residual_bundle,
+            use_market_prior=use_market_prior,
         )
 
         rows = []
@@ -1030,7 +1328,224 @@ with tab_slate:
             st.info("Teams on today's ESPN slate have not yet met the minimum games filter.")
 
 # ---------------------------------------------------------------------------
-# Tab 2: Custom Matchup Simulator
+# Tab 2: Daily Tracker & Results
+# ---------------------------------------------------------------------------
+with tab_tracker:
+    default_track_date = today_et - timedelta(days=1)
+    tc1, tc2, tc3, tc4 = st.columns([1.6, 1.5, 1.5, 1.4])
+    with tc1:
+        track_date = st.date_input(
+            "Tracker Date (ET)", value=default_track_date, key="tracker_date_input"
+        )
+    with tc2:
+        grade_scope = st.selectbox(
+            "Grade Filter",
+            options=["Actionable (Play + Lean)", "Play Only", "All Games w/ Lines", "Verify Injury"],
+            index=0,
+        )
+    with tc3:
+        staking_mode = st.selectbox(
+            "Unit Sizing Mode",
+            options=["1/4 Kelly Units", "Flat 1.00u per Bet"],
+            index=0,
+        )
+    with tc4:
+        st.write("")
+        sync_clicked = st.button("Sync & Settle Date", use_container_width=True)
+
+    tracker_df = _load_tracker_log()
+    track_date_str = track_date.isoformat()
+
+    # Auto-sync if the date isn't in the log yet, has unsettled games, or user clicked Sync
+    needs_sync = sync_clicked or tracker_df.empty or not (tracker_df["date"] == track_date_str).any()
+    if not needs_sync:
+        date_slice = tracker_df[tracker_df["date"] == track_date_str]
+        if (date_slice["state"] != "post").any():
+            needs_sync = True
+
+    if needs_sync:
+        t_games, t_err = fetch_espn_scoreboard(track_date, backfill_completed_odds=True)
+        if t_err:
+            st.warning(t_err)
+        if t_games:
+            t_oos = (
+                build_out_of_sample_lookup(
+                    games_df,
+                    track_season=current_season,
+                    ewm_span=ewm_span,
+                    prior_weight=prior_weight,
+                    min_games=min_games,
+                    use_market_prior=use_market_prior,
+                    archive_count=archived_spread_count,
+                    feature_schema=tuple(FEATURES),
+                )
+                if track_date < today_et
+                else {}
+            )
+            tracker_df = _sync_games_to_tracker(
+                target_date=track_date,
+                slate_games=t_games,
+                team_by_id=team_by_id,
+                oos_lookup=t_oos,
+                margin_model=margin_model,
+                win_model=win_model,
+                residual_bundle=residual_bundle,
+                use_market_prior=use_market_prior,
+            )
+
+    def _apply_grade_and_staking(df_in: pd.DataFrame) -> pd.DataFrame:
+        if df_in.empty:
+            return df_in.copy()
+        df_out = df_in.copy()
+        if grade_scope == "Actionable (Play + Lean)":
+            df_out = df_out[df_out["bet_grade"].isin(["Play", "Lean"])]
+        elif grade_scope == "Play Only":
+            df_out = df_out[df_out["bet_grade"] == "Play"]
+        elif grade_scope == "Verify Injury":
+            df_out = df_out[df_out["bet_grade"] == "Verify Injury"]
+        else:
+            df_out = df_out[df_out["home_point"].notna()]
+
+        if staking_mode == "Flat 1.00u per Bet":
+            df_out["calc_risk"] = np.where(df_out["ats_pick"].isin(["—", "No Edge"]), 0.0, 1.0)
+            df_out["calc_net"] = np.select(
+                [df_out["ats_result"] == "Win", df_out["ats_result"] == "Loss"],
+                [df_out["calc_risk"] * (100.0 / 110.0), -df_out["calc_risk"]],
+                default=0.0,
+            )
+        else:
+            df_out["calc_risk"] = df_out["units_risked"].fillna(0.0)
+            df_out["calc_net"] = df_out["net_units"].fillna(0.0)
+        return df_out
+
+    def _summarize_ats(df_sub: pd.DataFrame) -> dict:
+        settled = df_sub[df_sub["ats_result"].isin(["Win", "Loss", "Push"])]
+        wins = int((settled["ats_result"] == "Win").sum())
+        losses = int((settled["ats_result"] == "Loss").sum())
+        pushes = int((settled["ats_result"] == "Push").sum())
+        decided = wins + losses
+        win_pct = (wins / decided) if decided > 0 else 0.0
+        risked = float(settled["calc_risk"].sum())
+        net = float(settled["calc_net"].sum())
+        roi = (net / risked) if risked > 0 else 0.0
+
+        su_settled = df_sub[df_sub["su_result"].isin(["Win", "Loss"])]
+        su_w = int((su_settled["su_result"] == "Win").sum())
+        su_l = int((su_settled["su_result"] == "Loss").sum())
+        su_pct = (su_w / (su_w + su_l)) if (su_w + su_l) > 0 else 0.0
+
+        return {
+            "record": f"{wins}-{losses}" + (f"-{pushes}" if pushes > 0 else ""),
+            "win_pct": win_pct,
+            "net": net,
+            "risked": risked,
+            "roi": roi,
+            "su_record": f"{su_w}-{su_l}",
+            "su_pct": su_pct,
+            "pending": int((df_sub["ats_result"] == "Pending").sum()),
+        }
+
+    filtered_all = _apply_grade_and_staking(tracker_df)
+    filtered_day = filtered_all[filtered_all["date"] == track_date_str] if not filtered_all.empty else filtered_all
+
+    day_stats = _summarize_ats(filtered_day)
+    cum_stats = _summarize_ats(filtered_all)
+
+    st.subheader(f"Selected Date Summary ({track_date_str})")
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric(
+        "Day ATS Record",
+        day_stats["record"],
+        f"{day_stats['win_pct']:.1%} ATS ({day_stats['pending']} pending)",
+    )
+    d2.metric(
+        "Day Net Units (-110)",
+        f"{day_stats['net']:+.2f}u",
+        f"Risked: {day_stats['risked']:.2f}u",
+    )
+    d3.metric(
+        "Cumulative Tracked ATS",
+        cum_stats["record"],
+        f"{cum_stats['win_pct']:.1%} across {tracker_df['date'].nunique() if not tracker_df.empty else 0} day(s)",
+    )
+    d4.metric(
+        "Cumulative Net Units",
+        f"{cum_stats['net']:+.2f}u",
+        f"ROI: {cum_stats['roi']:+.1%} • SU: {cum_stats['su_record']}",
+    )
+
+    if not filtered_day.empty:
+        day_table = filtered_day.sort_values("abs_edge", ascending=False).copy()
+        day_table["Stake"] = day_table["calc_risk"].map(lambda u: f"{u:.2f}u")
+        day_table["Net P&L"] = day_table.apply(
+            lambda r: f"{r['calc_net']:+.2f}u"
+            if r["ats_result"] in ("Win", "Loss", "Push")
+            else "—",
+            axis=1,
+        )
+        day_table["ATS Pick"] = day_table["ats_pick"] + day_table["abs_edge"].map(
+            lambda e: f" (+{e:.1f})" if pd.notna(e) and e >= 0.1 else ""
+        )
+
+        show_cols = [
+            "status_display",
+            "matchup",
+            "model_line",
+            "espn_line",
+            "ATS Pick",
+            "bet_grade",
+            "Stake",
+            "final_score",
+            "ats_result",
+            "Net P&L",
+        ]
+        rename_map = {
+            "status_display": "Status",
+            "matchup": "Matchup",
+            "model_line": "Model Line",
+            "espn_line": "ESPN Line",
+            "bet_grade": "Grade",
+            "final_score": "Final Score",
+            "ats_result": "ATS Result",
+        }
+        st.dataframe(
+            day_table[show_cols].rename(columns=rename_map),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info(f"No games matching '{grade_scope}' found on {track_date_str}.")
+
+    # Multi-day cumulative chart & log management
+    if not filtered_all.empty:
+        settled_all = filtered_all[filtered_all["ats_result"].isin(["Win", "Loss", "Push"])]
+        if not settled_all.empty:
+            daily_curve = (
+                settled_all.groupby("date", as_index=True)["calc_net"]
+                .sum()
+                .sort_index()
+                .to_frame(name="Daily Net Units")
+            )
+            daily_curve["Cumulative Units"] = daily_curve["Daily Net Units"].cumsum()
+            st.subheader("Cumulative Tracked P&L (Units)")
+            st.line_chart(daily_curve)
+
+        dl_col, clr_col = st.columns([2, 1])
+        with dl_col:
+            st.download_button(
+                "Download Full Tracker CSV",
+                data=tracker_df.to_csv(index=False).encode("utf-8"),
+                file_name="cbb_daily_tracker.csv",
+                mime="text/csv",
+            )
+        with clr_col:
+            if st.button(f"Clear {track_date_str} from Log", use_container_width=True):
+                remaining = tracker_df[tracker_df["date"] != track_date_str]
+                _save_tracker_log(remaining)
+                st.rerun()
+
+# ---------------------------------------------------------------------------
+# Tab 3: Custom Matchup Simulator
 # ---------------------------------------------------------------------------
 with tab_matchup:
     if len(team_names) >= 2:
@@ -1055,7 +1570,7 @@ with tab_matchup:
 
         h_row = team_by_name[home_sel]
         a_row = team_by_name[away_sel]
-        sim_date = datetime.now(ZoneInfo("America/New_York")).date()
+        sim_date = today_et
 
         final_sp, raw_sp, h_prob, mode_lbl = predict_matchup_rows(
             h_row=h_row,
@@ -1110,7 +1625,7 @@ with tab_matchup:
         st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------------------------
-# Tab 3: Holdout Validation Metrics
+# Tab 4: Holdout Validation Metrics
 # ---------------------------------------------------------------------------
 with tab_perf:
     m1, m2, m3, m4 = st.columns(4)
@@ -1128,7 +1643,7 @@ with tab_perf:
         )
     with m3:
         render_card(
-            "Log Loss & Dispersion",
+            "Log Loss & Slope Scale",
             f"{metrics['log_loss']:.4f}",
             f"Alpha: {metrics['best_alpha']:.1f} • Scale: {metrics['scale_factor']:.2f}x",
         )
