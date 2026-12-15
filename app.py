@@ -70,17 +70,23 @@ TRACKER_COLS = [
     "state",
     "status_display",
     "pred_spread",
+    "open_home_point",
     "home_point",
+    "close_home_point",
     "model_line",
+    "open_line",
     "espn_line",
+    "close_line",
     "value_edge",
     "abs_edge",
     "bet_grade",
+    "pick_role",
     "units_risked",
     "home_win_prob",
     "mode",
     "su_pick",
     "ats_pick",
+    "clv_pts",
     "home_score",
     "away_score",
     "final_score",
@@ -97,7 +103,7 @@ TRACKER_COLS = [
 # ESPN Odds Persistence & Parsing Helpers
 # ---------------------------------------------------------------------------
 def _load_odds_snapshot() -> dict[str, dict]:
-    """Load saved pre-game ESPN spreads from session state and local JSON cache."""
+    """Load saved pre-game ESPN spreads (open + close) from session state and local JSON cache."""
     if "espn_odds_snapshot" not in st.session_state:
         disk_data: dict[str, dict] = {}
         if ODDS_CACHE_PATH.exists():
@@ -288,8 +294,9 @@ def fetch_espn_scoreboard(
     slate_date: date, backfill_completed_odds: bool = False
 ) -> tuple[list[dict], str | None]:
     """
-    Pull all D1 games, live/final scores, and pre-game/closing spreads for `slate_date`.
-    Snapshots live spreads locally and optionally backfills completed-game lines via Core API.
+    Pull all D1 games, live/final scores, and pre-game opening & closing spreads for `slate_date`.
+    Preserves first-seen opening spreads (`open_home_point`), updates closing spreads
+    (`close_home_point`) up to tip-off (and on final settlement), and freezes lines during live play.
     """
     date_str = slate_date.strftime("%Y%m%d")
     events, err = _fetch_espn_scoreboard_raw(date_str)
@@ -354,13 +361,13 @@ def fetch_espn_scoreboard(
             )
 
         odds_list = comp.get("odds") or []
-        home_point = None
+        live_home_point = None
         over_under = None
         provider = ""
 
         if odds_list:
             first_odds = odds_list[0]
-            home_point = _parse_espn_home_spread(first_odds, home_abbr, away_abbr)
+            live_home_point = _parse_espn_home_spread(first_odds, home_abbr, away_abbr)
             ou_raw = first_odds.get("overUnder")
             if ou_raw is not None:
                 try:
@@ -369,12 +376,37 @@ def fetch_espn_scoreboard(
                     over_under = None
             provider = first_odds.get("provider", {}).get("name", "ESPN")
 
-        if home_point is not None and event_id:
-            snapshot[event_id] = {"home_point": home_point, "provider": provider}
-            snapshot_dirty = True
-        elif event_id in snapshot:
-            home_point = snapshot[event_id].get("home_point")
-            provider = snapshot[event_id].get("provider", "ESPN")
+        prev_entry = snapshot.get(event_id, {}) if event_id else {}
+        stored_open = prev_entry.get("open_home_point")
+        if stored_open is None:
+            stored_open = prev_entry.get("home_point")
+        stored_close = prev_entry.get("close_home_point")
+        if stored_close is None:
+            stored_close = prev_entry.get("home_point")
+
+        open_home_point = stored_open
+        close_home_point = stored_close
+
+        if live_home_point is not None:
+            if open_home_point is None:
+                open_home_point = live_home_point
+            if state in ("pre", "post") or close_home_point is None:
+                close_home_point = live_home_point
+
+            if event_id:
+                new_snap = {
+                    "home_point": close_home_point,
+                    "open_home_point": open_home_point,
+                    "close_home_point": close_home_point,
+                    "provider": provider or prev_entry.get("provider", "ESPN"),
+                }
+                if snapshot.get(event_id) != new_snap:
+                    snapshot[event_id] = new_snap
+                    snapshot_dirty = True
+        elif prev_entry:
+            provider = prev_entry.get("provider", "ESPN")
+
+        eff_home_point = close_home_point if close_home_point is not None else open_home_point
 
         game_dict = {
             "game_id": event_id,
@@ -392,13 +424,15 @@ def fetch_espn_scoreboard(
             "status_display": status_display,
             "home_score": home_score,
             "away_score": away_score,
-            "home_point": home_point,
+            "home_point": eff_home_point,
+            "open_home_point": open_home_point,
+            "close_home_point": close_home_point,
             "over_under": over_under,
             "provider": provider,
         }
         games_out.append(game_dict)
 
-        if backfill_completed_odds and home_point is None and state == "post" and event_id:
+        if backfill_completed_odds and eff_home_point is None and state == "post" and event_id:
             missing_odds_tasks.append(game_dict)
 
     if missing_odds_tasks:
@@ -416,9 +450,17 @@ def fetch_espn_scoreboard(
             for fut, g in futures.items():
                 spread_val = fut.result()
                 if spread_val is not None:
+                    if g["open_home_point"] is None:
+                        g["open_home_point"] = spread_val
+                    g["close_home_point"] = spread_val
                     g["home_point"] = spread_val
                     g["provider"] = "ESPN"
-                    snapshot[g["game_id"]] = {"home_point": spread_val, "provider": "ESPN"}
+                    snapshot[g["game_id"]] = {
+                        "home_point": spread_val,
+                        "open_home_point": g["open_home_point"],
+                        "close_home_point": spread_val,
+                        "provider": "ESPN",
+                    }
                     snapshot_dirty = True
 
     if snapshot_dirty:
@@ -429,7 +471,7 @@ def fetch_espn_scoreboard(
 
 @st.cache_resource(
     ttl=CACHE_TTL,
-    show_spinner="Engineering opponent-adjusted features & calibrating RidgeCV...",
+    show_spinner="Engineering 3PT-luck-adjusted features & calibrating ensemble...",
 )
 def build_pipeline_artifacts(
     seasons: tuple[int, ...],
@@ -440,7 +482,7 @@ def build_pipeline_artifacts(
     include_live_season_in_fit: bool,
     archive_count: int = 0,
     feature_schema: tuple[str, ...] = tuple(FEATURES),
-    calibration_version: str = "v3_oof_slope",
+    calibration_version: str = "v4_tail_debiased",
 ):
     feat_cols = list(feature_schema)
     raw = _ensure_writable_df(get_raw_data(seasons))
@@ -482,6 +524,7 @@ def build_pipeline_artifacts(
         "log_loss": log_loss(test["home_win"], pred_prob),
         "best_alpha": eval_margin.alpha_,
         "scale_factor": eval_margin.scale_factor,
+        "tail_gamma": eval_margin.tail_gamma,
     }
 
     live_train = clean if include_live_season_in_fit else clean[clean["season"] <= eval_season]
@@ -493,6 +536,7 @@ def build_pipeline_artifacts(
     win_model.fit(live_train[feat_cols], live_train["home_win"], logreg__sample_weight=w_live)
     metrics["live_best_alpha"] = margin_model.alpha_
     metrics["live_scale_factor"] = margin_model.scale_factor
+    metrics["live_tail_gamma"] = margin_model.tail_gamma
     metrics["live_train_games"] = len(live_train)
 
     spreads_archive = load_closing_spreads_archive(CLOSING_ARCHIVE_PATH)
@@ -522,7 +566,7 @@ def build_out_of_sample_lookup(
     use_market_prior: bool = True,
     archive_count: int = 0,
     feature_schema: tuple[str, ...] = tuple(FEATURES),
-    calibration_version: str = "v3_oof_slope",
+    calibration_version: str = "v4_tail_debiased",
 ) -> dict[str, dict]:
     """
     Train strictly on seasons < `track_season` and pre-compute leak-free
@@ -615,6 +659,33 @@ def format_spread_text(home_name: str, away_name: str, pred_spread: float) -> st
     return f"{fav} -{abs(pred_spread):.1f}"
 
 
+def _format_home_point_str(home_name: str, away_name: str, home_pt: float | None) -> str:
+    """Format a home-perspective point spread into readable team notation."""
+    if home_pt is None or pd.isna(home_pt):
+        return "—"
+    val = float(home_pt)
+    if abs(val) < 0.05:
+        return "PK"
+    if val < 0:
+        return f"{home_name} {val:.1f}"
+    return f"{away_name} -{val:.1f}"
+
+
+def classify_ats_side(pred_spread: float, home_pt: float | None) -> str:
+    """Return 'Favorite', 'Underdog', 'Pick\'em', or '—' for the side the model backs ATS."""
+    if home_pt is None or pd.isna(home_pt):
+        return "—"
+    vegas_home_margin = -float(home_pt)
+    diff = float(pred_spread) - vegas_home_margin
+    if abs(diff) < 0.1:
+        return "—"
+    if abs(vegas_home_margin) < 0.05:
+        return "Pick'em"
+    backs_home = diff > 0
+    home_is_fav = vegas_home_margin > 0
+    return "Favorite" if (backs_home == home_is_fav) else "Underdog"
+
+
 def format_market_and_edge(
     home_name: str, away_name: str, pred_spread: float, home_pt: float | None
 ) -> tuple[str, str, float]:
@@ -625,14 +696,9 @@ def format_market_and_edge(
     if home_pt is None or pd.isna(home_pt):
         return "—", "—", 0.0
 
-    if abs(home_pt) < 0.05:
-        mkt_str = "PK"
-    elif home_pt < 0:
-        mkt_str = f"{home_name} {home_pt:.1f}"
-    else:
-        mkt_str = f"{away_name} -{home_pt:.1f}"
+    mkt_str = _format_home_point_str(home_name, away_name, home_pt)
 
-    vegas_home_margin = -home_pt
+    vegas_home_margin = -float(home_pt)
     diff = pred_spread - vegas_home_margin
     abs_edge = abs(diff)
 
@@ -642,7 +708,7 @@ def format_market_and_edge(
         sign = "+" if home_pt > 0 else ""
         edge_str = f"{home_name} {sign}{home_pt:.1f} (+{abs_edge:.1f})"
     else:
-        away_pt = -home_pt
+        away_pt = -float(home_pt)
         sign = "+" if away_pt > 0 else ""
         edge_str = f"{away_name} {sign}{away_pt:.1f} (+{abs_edge:.1f})"
 
@@ -659,8 +725,8 @@ def evaluate_bet_signal(
     """
     Classify a game's edge into a Bet Grade tier and compute Quarter-Kelly
     unit sizing (where 1.00u = 1% of bankroll at standard -110 odds), with
-    symmetric edge surcharges and stake caps on double-digit spreads (both
-    big favorites and big underdogs).
+    a directional underdog-compression hurdle so mean-reversion alone does not
+    over-select underdogs.
     Returns (grade_label, unit_display_str, numeric_units).
     """
     if not has_line:
@@ -670,26 +736,39 @@ def evaluate_bet_signal(
     is_residual = "Residual" in mode_label
 
     if is_box_only:
-        pass_cut, lean_cut, play_max = 2.25, 3.25, 7.00
+        pass_cut, lean_cut, play_max = 2.00, 3.00, 7.50
         eff_edge = 0.55 * abs_edge
     elif is_residual:
-        pass_cut, lean_cut, play_max = 1.00, 1.50, 3.75
+        pass_cut, lean_cut, play_max = 0.90, 1.40, 3.75
         eff_edge = abs_edge
     else:
-        # Market Blend (75/25 Warmup) is scaled by 0.25x
-        pass_cut, lean_cut, play_max = 0.90, 1.30, 2.50
+        # De-Biased Market Blend
+        pass_cut, lean_cut, play_max = 0.85, 1.25, 3.00
         eff_edge = abs_edge
 
-    # Symmetric big-spread guard: tighten cutoffs and cap stakes on 10+ pt spreads
-    # whether backing the big favorite (blowout/garbage-time risk) or big underdog (talent mismatch)
     is_big_spread_play = False
     abs_mkt = abs(float(home_point)) if home_point is not None and pd.notna(home_point) else 0.0
-    if home_point is not None and pd.notna(home_point) and pred_spread is not None and abs_mkt >= 10.0:
+
+    if home_point is not None and pd.notna(home_point) and pred_spread is not None:
         vegas_home_margin = -float(home_point)
-        if abs(float(pred_spread) - vegas_home_margin) >= 0.1:
+        pick_role = classify_ats_side(float(pred_spread), float(home_point))
+
+        # Directional underdog-compression penalty: require stronger evidence when
+        # backing an underdog purely because |pred_spread| < |vegas_home_margin|
+        is_pure_compression = (
+            pick_role == "Underdog"
+            and abs(float(pred_spread)) < abs(vegas_home_margin)
+            and np.sign(float(pred_spread)) == np.sign(vegas_home_margin)
+        )
+        if is_pure_compression:
+            comp_penalty = 0.95 if is_box_only else 0.45
+            pass_cut += comp_penalty
+            lean_cut += comp_penalty
+
+        if abs_mkt >= 10.0 and abs(float(pred_spread) - vegas_home_margin) >= 0.1:
             is_big_spread_play = True
             excess_spread = abs_mkt - 10.0
-            surcharge_rate = 0.12 if is_box_only else 0.045
+            surcharge_rate = 0.10 if is_box_only else 0.04
             surcharge = surcharge_rate * excess_spread
             pass_cut += surcharge
             lean_cut += surcharge
@@ -717,8 +796,34 @@ def evaluate_bet_signal(
     return grade, f"{quarter_kelly_units:.2f}u", quarter_kelly_units
 
 
+def _compute_clv_pts(
+    pred_spread: float,
+    bet_home_point: float | None,
+    close_home_point: float | None,
+) -> float:
+    """
+    Compute signed Closing Line Value (CLV) in points for the side backed by `pred_spread`:
+      CLV = side_sign * (bet_home_point - close_home_point)
+    Positive values mean the model/bettor captured a better number than the closing spread.
+    """
+    if (
+        bet_home_point is None
+        or close_home_point is None
+        or pd.isna(bet_home_point)
+        or pd.isna(close_home_point)
+    ):
+        return np.nan
+
+    model_cover_edge = float(pred_spread) + float(bet_home_point)
+    if abs(model_cover_edge) < 0.05:
+        return np.nan
+
+    side_sign = 1.0 if model_cover_edge > 0 else -1.0
+    return float(side_sign * (float(bet_home_point) - float(close_home_point)))
+
+
 def _load_tracker_log() -> pd.DataFrame:
-    """Load the persistent daily bet & result tracker CSV."""
+    """Load the persistent daily bet & result tracker CSV (migrating older schemas safely)."""
     if not TRACKER_LOG_PATH.exists():
         return pd.DataFrame(columns=TRACKER_COLS)
     try:
@@ -728,8 +833,56 @@ def _load_tracker_log() -> pd.DataFrame:
                 df[col] = np.nan
         df["game_id"] = df["game_id"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
         df["date"] = df["date"].astype(str).str.strip()
-        for num_col in ["pred_spread", "home_point", "abs_edge", "units_risked", "home_win_prob", "cover_margin", "net_units"]:
+        num_cols = [
+            "pred_spread",
+            "open_home_point",
+            "home_point",
+            "close_home_point",
+            "abs_edge",
+            "units_risked",
+            "home_win_prob",
+            "clv_pts",
+            "cover_margin",
+            "net_units",
+        ]
+        for num_col in num_cols:
             df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
+
+        df["open_home_point"] = df["open_home_point"].fillna(df["home_point"])
+        df["close_home_point"] = df["close_home_point"].fillna(df["home_point"])
+
+        missing_open_str = df["open_line"].isna() | (df["open_line"].astype(str).isin(["", "nan", "None"]))
+        if missing_open_str.any():
+            df.loc[missing_open_str, "open_line"] = df.loc[missing_open_str].apply(
+                lambda r: _format_home_point_str(
+                    str(r.get("home_name", "")), str(r.get("away_name", "")), r.get("open_home_point")
+                ),
+                axis=1,
+            )
+
+        missing_close_str = df["close_line"].isna() | (df["close_line"].astype(str).isin(["", "nan", "None"]))
+        if missing_close_str.any():
+            df.loc[missing_close_str, "close_line"] = df.loc[missing_close_str].apply(
+                lambda r: _format_home_point_str(
+                    str(r.get("home_name", "")), str(r.get("away_name", "")), r.get("close_home_point")
+                ),
+                axis=1,
+            )
+
+        missing_role = df["pick_role"].isna() | (df["pick_role"].astype(str).isin(["", "nan", "None"]))
+        if missing_role.any():
+            df.loc[missing_role, "pick_role"] = df.loc[missing_role].apply(
+                lambda r: classify_ats_side(r["pred_spread"], r["home_point"]),
+                axis=1,
+            )
+
+        missing_clv = df["clv_pts"].isna() & df["home_point"].notna() & df["close_home_point"].notna()
+        if missing_clv.any():
+            df.loc[missing_clv, "clv_pts"] = df.loc[missing_clv].apply(
+                lambda r: _compute_clv_pts(r["pred_spread"], r["home_point"], r["close_home_point"]),
+                axis=1,
+            )
+
         df["locked_pregame"] = df["locked_pregame"].fillna(False).astype(bool)
         return df[TRACKER_COLS].drop_duplicates(subset=["date", "game_id"], keep="last").reset_index(drop=True)
     except Exception:
@@ -758,9 +911,11 @@ def _build_tracker_row(
     existing_row: dict | None = None,
 ) -> dict:
     """
-    Construct or settle a daily tracker row. If a pre-game projection was already
-    locked before tip-off, preserve its pre-tip line/edge/units while settling final scores.
+    Construct or settle a daily tracker row. Preserves first-seen opening spreads
+    (`open_home_point`) and locked pre-tip bet lines (`home_point`), while updating
+    `close_home_point` up to tip-off (and on final settlement) to compute Closing Line Value.
     """
+    state = game_dict.get("state", "pre")
     use_locked = (
         existing_row is not None
         and bool(existing_row.get("locked_pregame", False))
@@ -786,7 +941,38 @@ def _build_tracker_row(
         eff_home_prob = float(home_prob)
         eff_mode = mode_label
 
+    eff_open_point = None
+    if existing_row is not None and pd.notna(existing_row.get("open_home_point")):
+        eff_open_point = float(existing_row["open_home_point"])
+    elif existing_row is not None and pd.notna(existing_row.get("home_point")):
+        eff_open_point = float(existing_row["home_point"])
+    elif game_dict.get("open_home_point") is not None and pd.notna(game_dict.get("open_home_point")):
+        eff_open_point = float(game_dict["open_home_point"])
+    else:
+        eff_open_point = eff_home_point
+
+    incoming_close = game_dict.get("close_home_point")
+    if incoming_close is None or pd.isna(incoming_close):
+        incoming_close = home_point
+
+    existing_close = (
+        float(existing_row["close_home_point"])
+        if existing_row is not None and pd.notna(existing_row.get("close_home_point"))
+        else None
+    )
+
+    if state in ("pre", "post") and incoming_close is not None and pd.notna(incoming_close):
+        eff_close_point = float(incoming_close)
+    elif existing_close is not None:
+        eff_close_point = existing_close
+    elif incoming_close is not None and pd.notna(incoming_close):
+        eff_close_point = float(incoming_close)
+    else:
+        eff_close_point = eff_home_point
+
     has_line = eff_home_point is not None and pd.notna(eff_home_point)
+    open_str = _format_home_point_str(home_name, away_name, eff_open_point)
+    close_str = _format_home_point_str(home_name, away_name, eff_close_point)
     mkt_str, edge_str, abs_edge = format_market_and_edge(
         home_name, away_name, eff_pred_spread, eff_home_point
     )
@@ -797,6 +983,7 @@ def _build_tracker_row(
         home_point=eff_home_point,
         pred_spread=eff_pred_spread,
     )
+    pick_role = classify_ats_side(eff_pred_spread, eff_home_point)
 
     su_pick = home_name if eff_pred_spread >= 0 else away_name
 
@@ -814,7 +1001,8 @@ def _build_tracker_row(
             sign = "+" if away_pt > 0 else ""
             ats_pick = f"{away_name} {sign}{away_pt:.1f}"
 
-    state = game_dict.get("state", "pre")
+    clv_pts = _compute_clv_pts(eff_pred_spread, eff_home_point, eff_close_point) if has_line else np.nan
+
     h_score = game_dict.get("home_score")
     a_score = game_dict.get("away_score")
 
@@ -865,17 +1053,23 @@ def _build_tracker_row(
         "state": state,
         "status_display": game_dict.get("status_display", ""),
         "pred_spread": eff_pred_spread,
+        "open_home_point": eff_open_point if eff_open_point is not None else np.nan,
         "home_point": eff_home_point if has_line else np.nan,
+        "close_home_point": eff_close_point if eff_close_point is not None else np.nan,
         "model_line": format_spread_text(home_name, away_name, eff_pred_spread),
+        "open_line": open_str,
         "espn_line": mkt_str,
+        "close_line": close_str,
         "value_edge": edge_str,
         "abs_edge": abs_edge,
         "bet_grade": grade_label,
+        "pick_role": pick_role,
         "units_risked": float(num_units),
         "home_win_prob": eff_home_prob,
         "mode": eff_mode,
         "su_pick": su_pick,
         "ats_pick": ats_pick,
+        "clv_pts": clv_pts,
         "home_score": h_sc if (state == "post" and h_score is not None) else np.nan,
         "away_score": a_sc if (state == "post" and a_score is not None) else np.nan,
         "final_score": final_score,
@@ -1099,7 +1293,7 @@ with st.sidebar:
     use_market_prior = st.checkbox(
         "Anchor projections to ESPN lines (Injury/News Proxy)",
         value=True,
-        help="Uses Residual RidgeCV (once 150+ closing lines are archived) or a 75/25 market warmup blend so injury news priced into spreads is respected.",
+        help="Uses zero-centered Residual RidgeCV (once 150+ closing lines are archived) or a de-biased market blend so big favorites are not compressed toward zero.",
     )
     ewm_span = st.slider("Rolling EWMA Span (games)", min_value=5, max_value=20, value=10)
     prior_weight = st.slider(
@@ -1176,7 +1370,7 @@ st.caption(
     f"Box-score data through **{latest_date.strftime('%Y-%m-%d') if pd.notna(latest_date) else 'N/A'}** "
     f"• Holdout ({metrics['eval_season']}) MAE: **{metrics['mae']:.2f} pts** "
     f"• Win Acc: **{metrics['accuracy']:.1%}** "
-    f"• OOF Slope Scale: **{metrics['live_scale_factor']:.2f}x**"
+    f"• Slope/Tail: **{metrics['live_scale_factor']:.2f}x / +{metrics['live_tail_gamma']:.4f}**"
 )
 
 tab_slate, tab_tracker, tab_matchup, tab_perf = st.tabs(
@@ -1228,7 +1422,6 @@ with tab_slate:
             else {}
         )
 
-        # Automatically lock pre-game lines & settle finished games in daily_tracker_log.csv
         _sync_games_to_tracker(
             target_date=slate_date,
             slate_games=slate_games,
@@ -1279,6 +1472,7 @@ with tab_slate:
                 home_point=g["home_point"],
                 pred_spread=pred_spread,
             )
+            pick_role = classify_ats_side(pred_spread, g["home_point"])
 
             fav_prob = home_prob if pred_spread >= 0 else (1.0 - home_prob)
             fav_name = home_name if pred_spread >= 0 else away_name
@@ -1290,6 +1484,7 @@ with tab_slate:
                     "Model Line": format_spread_text(home_name, away_name, pred_spread),
                     "ESPN Line": mkt_str,
                     "Value / Edge": edge_str,
+                    "Side": pick_role,
                     "Bet Grade": grade_label,
                     "1/4 Kelly": unit_str,
                     "Win Prob": f"{fav_name} {fav_prob:.1%} ({prob_to_american_odds(fav_prob)})",
@@ -1302,15 +1497,17 @@ with tab_slate:
         if rows:
             slate_df = pd.DataFrame(rows).sort_values("_abs_edge", ascending=False)
 
+            actionable_df = slate_df[slate_df["Bet Grade"].isin(["Play", "Lean"])]
             play_cnt = int((slate_df["Bet Grade"] == "Play").sum())
             lean_cnt = int((slate_df["Bet Grade"] == "Lean").sum())
-            verify_cnt = int((slate_df["Bet Grade"] == "Verify Injury").sum())
+            fav_picks = int((actionable_df["Side"] == "Favorite").sum())
+            dog_picks = int((actionable_df["Side"] == "Underdog").sum())
             total_units = float(slate_df["_units"].sum())
 
             s1, s2, s3, s4 = st.columns(4)
-            s1.metric("Play Grade Games", play_cnt)
-            s2.metric("Lean Grade Games", lean_cnt)
-            s3.metric("Verify Injury Flags", verify_cnt)
+            s1.metric("Play / Lean Picks", f"{play_cnt} Play • {lean_cnt} Lean")
+            s2.metric("Actionable Side Split", f"{fav_picks} Fav / {dog_picks} Dog")
+            s3.metric("Verify Injury Flags", int((slate_df["Bet Grade"] == "Verify Injury").sum()))
             s4.metric("Total 1/4 Kelly Exposure", f"{total_units:.2f}u")
 
             display_df = (
@@ -1328,7 +1525,7 @@ with tab_slate:
             st.info("Teams on today's ESPN slate have not yet met the minimum games filter.")
 
 # ---------------------------------------------------------------------------
-# Tab 2: Daily Tracker & Results
+# Tab 2: Daily Tracker & Results (with Opening/Closing Spreads & CLV)
 # ---------------------------------------------------------------------------
 with tab_tracker:
     default_track_date = today_et - timedelta(days=1)
@@ -1356,7 +1553,6 @@ with tab_tracker:
     tracker_df = _load_tracker_log()
     track_date_str = track_date.isoformat()
 
-    # Auto-sync if the date isn't in the log yet, has unsettled games, or user clicked Sync
     needs_sync = sync_clicked or tracker_df.empty or not (tracker_df["date"] == track_date_str).any()
     if not needs_sync:
         date_slice = tracker_df[tracker_df["date"] == track_date_str]
@@ -1434,6 +1630,12 @@ with tab_tracker:
         su_l = int((su_settled["su_result"] == "Loss").sum())
         su_pct = (su_w / (su_w + su_l)) if (su_w + su_l) > 0 else 0.0
 
+        clv_valid = df_sub[
+            df_sub["clv_pts"].notna() & (~df_sub["ats_pick"].isin(["—", "No Edge"]))
+        ]["clv_pts"]
+        avg_clv = float(clv_valid.mean()) if not clv_valid.empty else np.nan
+        beat_close_pct = float((clv_valid > 0.05).mean()) if not clv_valid.empty else np.nan
+
         return {
             "record": f"{wins}-{losses}" + (f"-{pushes}" if pushes > 0 else ""),
             "win_pct": win_pct,
@@ -1443,213 +1645,6 @@ with tab_tracker:
             "su_record": f"{su_w}-{su_l}",
             "su_pct": su_pct,
             "pending": int((df_sub["ats_result"] == "Pending").sum()),
-        }
-
-    filtered_all = _apply_grade_and_staking(tracker_df)
-    filtered_day = filtered_all[filtered_all["date"] == track_date_str] if not filtered_all.empty else filtered_all
-
-    day_stats = _summarize_ats(filtered_day)
-    cum_stats = _summarize_ats(filtered_all)
-
-    st.subheader(f"Selected Date Summary ({track_date_str})")
-    d1, d2, d3, d4 = st.columns(4)
-    d1.metric(
-        "Day ATS Record",
-        day_stats["record"],
-        f"{day_stats['win_pct']:.1%} ATS ({day_stats['pending']} pending)",
-    )
-    d2.metric(
-        "Day Net Units (-110)",
-        f"{day_stats['net']:+.2f}u",
-        f"Risked: {day_stats['risked']:.2f}u",
-    )
-    d3.metric(
-        "Cumulative Tracked ATS",
-        cum_stats["record"],
-        f"{cum_stats['win_pct']:.1%} across {tracker_df['date'].nunique() if not tracker_df.empty else 0} day(s)",
-    )
-    d4.metric(
-        "Cumulative Net Units",
-        f"{cum_stats['net']:+.2f}u",
-        f"ROI: {cum_stats['roi']:+.1%} • SU: {cum_stats['su_record']}",
-    )
-
-    if not filtered_day.empty:
-        day_table = filtered_day.sort_values("abs_edge", ascending=False).copy()
-        day_table["Stake"] = day_table["calc_risk"].map(lambda u: f"{u:.2f}u")
-        day_table["Net P&L"] = day_table.apply(
-            lambda r: f"{r['calc_net']:+.2f}u"
-            if r["ats_result"] in ("Win", "Loss", "Push")
-            else "—",
-            axis=1,
-        )
-        day_table["ATS Pick"] = day_table["ats_pick"] + day_table["abs_edge"].map(
-            lambda e: f" (+{e:.1f})" if pd.notna(e) and e >= 0.1 else ""
-        )
-
-        show_cols = [
-            "status_display",
-            "matchup",
-            "model_line",
-            "espn_line",
-            "ATS Pick",
-            "bet_grade",
-            "Stake",
-            "final_score",
-            "ats_result",
-            "Net P&L",
-        ]
-        rename_map = {
-            "status_display": "Status",
-            "matchup": "Matchup",
-            "model_line": "Model Line",
-            "espn_line": "ESPN Line",
-            "bet_grade": "Grade",
-            "final_score": "Final Score",
-            "ats_result": "ATS Result",
-        }
-        st.dataframe(
-            day_table[show_cols].rename(columns=rename_map),
-            use_container_width=True,
-            hide_index=True,
-        )
-    else:
-        st.info(f"No games matching '{grade_scope}' found on {track_date_str}.")
-
-    # Multi-day cumulative chart & log management
-    if not filtered_all.empty:
-        settled_all = filtered_all[filtered_all["ats_result"].isin(["Win", "Loss", "Push"])]
-        if not settled_all.empty:
-            daily_curve = (
-                settled_all.groupby("date", as_index=True)["calc_net"]
-                .sum()
-                .sort_index()
-                .to_frame(name="Daily Net Units")
-            )
-            daily_curve["Cumulative Units"] = daily_curve["Daily Net Units"].cumsum()
-            st.subheader("Cumulative Tracked P&L (Units)")
-            st.line_chart(daily_curve)
-
-        dl_col, clr_col = st.columns([2, 1])
-        with dl_col:
-            st.download_button(
-                "Download Full Tracker CSV",
-                data=tracker_df.to_csv(index=False).encode("utf-8"),
-                file_name="cbb_daily_tracker.csv",
-                mime="text/csv",
-            )
-        with clr_col:
-            if st.button(f"Clear {track_date_str} from Log", use_container_width=True):
-                remaining = tracker_df[tracker_df["date"] != track_date_str]
-                _save_tracker_log(remaining)
-                st.rerun()
-
-# ---------------------------------------------------------------------------
-# Tab 3: Custom Matchup Simulator
-# ---------------------------------------------------------------------------
-with tab_matchup:
-    if len(team_names) >= 2:
-        c1, c2, c3, c4 = st.columns([3, 3, 2, 2])
-        with c1:
-            away_sel = st.selectbox("Away Team", team_names, index=0)
-        with c2:
-            home_sel = st.selectbox("Home Team", team_names, index=1)
-        with c3:
-            neutral_sel = st.checkbox("Neutral Court", value=False)
-        with c4:
-            manual_spread_str = st.text_input(
-                "Market Home Spread (optional)", placeholder="e.g. -4.5"
-            )
-
-        manual_hp = None
-        if manual_spread_str.strip():
-            try:
-                manual_hp = float(manual_spread_str.strip())
-            except ValueError:
-                st.warning("Enter a numeric spread from the home team's perspective (e.g., -4.5).")
-
-        h_row = team_by_name[home_sel]
-        a_row = team_by_name[away_sel]
-        sim_date = today_et
-
-        final_sp, raw_sp, h_prob, mode_lbl = predict_matchup_rows(
-            h_row=h_row,
-            a_row=a_row,
-            margin_model=margin_model,
-            win_model=win_model,
-            neutral_site=neutral_sel,
-            game_date=sim_date,
-            home_point=manual_hp,
-            residual_bundle=residual_bundle,
-            use_market_prior=use_market_prior,
-        )
-        mkt_str, edge_str, sim_abs_edge = format_market_and_edge(
-            home_sel, away_sel, final_sp, manual_hp
-        )
-        sim_grade, sim_units, _ = evaluate_bet_signal(
-            abs_edge=sim_abs_edge,
-            has_line=(manual_hp is not None),
-            mode_label=mode_lbl,
-            home_point=manual_hp,
-            pred_spread=final_sp,
-        )
-
-        k1, k2, k3, k4 = st.columns(4)
-        with k1:
-            render_card(
-                "Projected Spread",
-                html.escape(format_spread_text(home_sel, away_sel, final_sp)),
-                f"Pure box-score: {format_spread_text(home_sel, away_sel, raw_sp)}",
-            )
-        with k2:
-            render_card(
-                f"{home_sel} Win Prob",
-                f"{h_prob:.1%}",
-                f"Fair ML: {prob_to_american_odds(h_prob)}",
-            )
-        with k3:
-            render_card(
-                f"{away_sel} Win Prob",
-                f"{1.0 - h_prob:.1%}",
-                f"Fair ML: {prob_to_american_odds(1.0 - h_prob)}",
-            )
-        with k4:
-            render_card(
-                "Market Edge & Signal",
-                html.escape(f"{edge_str} • {sim_grade}"),
-                f"Market: {mkt_str} • 1/4 Kelly: {sim_units} ({mode_lbl})",
-            )
-
-        st.subheader("Opponent-Adjusted Four Factors & Efficiency")
-        comp_df = build_comparison_table(h_row, a_row, game_date=sim_date)
-        st.dataframe(comp_df, use_container_width=True, hide_index=True)
-
-# ---------------------------------------------------------------------------
-# Tab 4: Holdout Validation Metrics
-# ---------------------------------------------------------------------------
-with tab_perf:
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        render_card(
-            f"{metrics['eval_season']} Holdout MAE",
-            f"{metrics['mae']:.2f} pts",
-            f"RMSE: {metrics['rmse']:.2f} pts ({metrics['test_games']:,} games)",
-        )
-    with m2:
-        render_card(
-            "Straight-Up Accuracy",
-            f"{metrics['accuracy']:.1%}",
-            f"Brier Score: {metrics['brier']:.4f}",
-        )
-    with m3:
-        render_card(
-            "Log Loss & Slope Scale",
-            f"{metrics['log_loss']:.4f}",
-            f"Alpha: {metrics['best_alpha']:.1f} • Scale: {metrics['scale_factor']:.2f}x",
-        )
-    with m4:
-        render_card(
-            "Live Training Pool",
-            f"{metrics['live_train_games']:,} games",
-            f"Live Alpha: {metrics['live_best_alpha']:.1f} • Scale: {metrics['live_scale_factor']:.2f}x",
-        )
+            "avg_clv": avg_clv,
+            "beat_close_pct": beat_close_pct,
+            "clv_n": int(len(
