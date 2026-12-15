@@ -742,7 +742,6 @@ def evaluate_bet_signal(
         pass_cut, lean_cut, play_max = 0.90, 1.40, 3.75
         eff_edge = abs_edge
     else:
-        # De-Biased Market Blend
         pass_cut, lean_cut, play_max = 0.85, 1.25, 3.00
         eff_edge = abs_edge
 
@@ -753,8 +752,6 @@ def evaluate_bet_signal(
         vegas_home_margin = -float(home_point)
         pick_role = classify_ats_side(float(pred_spread), float(home_point))
 
-        # Directional underdog-compression penalty: require stronger evidence when
-        # backing an underdog purely because |pred_spread| < |vegas_home_margin|
         is_pure_compression = (
             pick_role == "Underdog"
             and abs(float(pred_spread)) < abs(vegas_home_margin)
@@ -781,10 +778,9 @@ def evaluate_bet_signal(
 
     grade = "Lean" if abs_edge < lean_cut else "Play"
 
-    # Logistic approximation to Normal CDF with CBB margin sigma = 11.0 pts
     z = eff_edge / 11.0
     p_cover = float(1.0 / (1.0 + np.exp(-1.702 * z)))
-    payout_b = 100.0 / 110.0  # -110 odds
+    payout_b = 100.0 / 110.0
     full_kelly_pct = (p_cover - (1.0 - p_cover) / payout_b) * 100.0
 
     max_units = 3.00
@@ -804,7 +800,6 @@ def _compute_clv_pts(
     """
     Compute signed Closing Line Value (CLV) in points for the side backed by `pred_spread`:
       CLV = side_sign * (bet_home_point - close_home_point)
-    Positive values mean the model/bettor captured a better number than the closing spread.
     """
     if (
         bet_home_point is None
@@ -910,11 +905,7 @@ def _build_tracker_row(
     mode_label: str,
     existing_row: dict | None = None,
 ) -> dict:
-    """
-    Construct or settle a daily tracker row. Preserves first-seen opening spreads
-    (`open_home_point`) and locked pre-tip bet lines (`home_point`), while updating
-    `close_home_point` up to tip-off (and on final settlement) to compute Closing Line Value.
-    """
+    """Construct or settle a daily tracker row with open, bet, and closing lines."""
     state = game_dict.get("state", "pre")
     use_locked = (
         existing_row is not None
@@ -984,7 +975,6 @@ def _build_tracker_row(
         pred_spread=eff_pred_spread,
     )
     pick_role = classify_ats_side(eff_pred_spread, eff_home_point)
-
     su_pick = home_name if eff_pred_spread >= 0 else away_name
 
     ats_pick = "—"
@@ -1092,10 +1082,7 @@ def _sync_games_to_tracker(
     residual_bundle: dict | None,
     use_market_prior: bool,
 ) -> pd.DataFrame:
-    """
-    Upsert all matched games for `target_date` into `daily_tracker_log.csv` and
-    return the updated tracker DataFrame.
-    """
+    """Upsert all matched games for `target_date` into `daily_tracker_log.csv`."""
     log_df = _load_tracker_log()
     date_str = target_date.isoformat()
 
@@ -1170,9 +1157,7 @@ def predict_matchup_rows(
     residual_bundle: dict | None = None,
     use_market_prior: bool = True,
 ) -> tuple[float, float, float, str]:
-    """
-    Returns (final_pred_spread, raw_box_spread, home_win_prob, prediction_mode).
-    """
+    """Returns (final_pred_spread, raw_box_spread, home_win_prob, prediction_mode)."""
     feat_dict = build_feature_row(
         h_row, a_row, neutral_site=neutral_site, game_date=game_date
     )
@@ -1647,4 +1632,266 @@ with tab_tracker:
             "pending": int((df_sub["ats_result"] == "Pending").sum()),
             "avg_clv": avg_clv,
             "beat_close_pct": beat_close_pct,
-            "clv_n": int(len(
+            "clv_n": int(len(clv_valid)),
+        }
+
+    filtered_all = _apply_grade_and_staking(tracker_df)
+    filtered_day = (
+        filtered_all[filtered_all["date"] == track_date_str]
+        if not filtered_all.empty
+        else filtered_all
+    )
+
+    day_stats = _summarize_ats(filtered_day)
+    cum_stats = _summarize_ats(filtered_all)
+
+    st.subheader(f"Selected Date Summary ({track_date_str})")
+    d1, d2, d3, d4, d5 = st.columns(5)
+    d1.metric(
+        "Day ATS Record",
+        day_stats["record"],
+        f"{day_stats['win_pct']:.1%} ATS ({day_stats['pending']} pending)",
+    )
+    d2.metric(
+        "Day Net Units (-110)",
+        f"{day_stats['net']:+.2f}u",
+        f"Risked: {day_stats['risked']:.2f}u",
+    )
+    d3.metric(
+        "Day Avg CLV",
+        f"{day_stats['avg_clv']:+.2f} pts" if pd.notna(day_stats["avg_clv"]) else "—",
+        f"{day_stats['beat_close_pct']:.0%} beat close ({day_stats['clv_n']} picks)"
+        if pd.notna(day_stats["beat_close_pct"])
+        else "No tracked lines",
+    )
+    d4.metric(
+        "Cumulative Tracked ATS",
+        cum_stats["record"],
+        f"{cum_stats['win_pct']:.1%} across {tracker_df['date'].nunique() if not tracker_df.empty else 0} day(s)",
+    )
+    d5.metric(
+        "Cumulative Net & CLV",
+        f"{cum_stats['net']:+.2f}u",
+        f"ROI: {cum_stats['roi']:+.1%} • CLV: {cum_stats['avg_clv']:+.2f} pts"
+        if pd.notna(cum_stats["avg_clv"])
+        else f"ROI: {cum_stats['roi']:+.1%} • SU: {cum_stats['su_record']}",
+    )
+
+    if not filtered_day.empty:
+        day_table = filtered_day.sort_values("abs_edge", ascending=False).copy()
+        day_table["Stake"] = day_table["calc_risk"].map(lambda u: f"{u:.2f}u")
+        day_table["CLV"] = day_table.apply(
+            lambda r: f"{r['clv_pts']:+.1f} pts"
+            if pd.notna(r["clv_pts"]) and r["ats_pick"] not in ("—", "No Edge")
+            else "—",
+            axis=1,
+        )
+        day_table["Net P&L"] = day_table.apply(
+            lambda r: f"{r['calc_net']:+.2f}u"
+            if r["ats_result"] in ("Win", "Loss", "Push")
+            else "—",
+            axis=1,
+        )
+        day_table["ATS Pick"] = day_table["ats_pick"] + day_table["abs_edge"].map(
+            lambda e: f" (+{e:.1f})" if pd.notna(e) and e >= 0.1 else ""
+        )
+
+        show_cols = [
+            "status_display",
+            "matchup",
+            "model_line",
+            "open_line",
+            "espn_line",
+            "close_line",
+            "CLV",
+            "ATS Pick",
+            "pick_role",
+            "bet_grade",
+            "Stake",
+            "final_score",
+            "ats_result",
+            "Net P&L",
+        ]
+        rename_map = {
+            "status_display": "Status",
+            "matchup": "Matchup",
+            "model_line": "Model Line",
+            "open_line": "Open Line",
+            "espn_line": "Bet Line",
+            "close_line": "Close Line",
+            "pick_role": "Side",
+            "bet_grade": "Grade",
+            "final_score": "Final Score",
+            "ats_result": "ATS Result",
+        }
+        st.dataframe(
+            day_table[show_cols].rename(columns=rename_map),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info(f"No games matching '{grade_scope}' found on {track_date_str}.")
+
+    if not filtered_all.empty:
+        settled_all = filtered_all[filtered_all["ats_result"].isin(["Win", "Loss", "Push"])]
+        clv_all = filtered_all[
+            filtered_all["clv_pts"].notna() & (~filtered_all["ats_pick"].isin(["—", "No Edge"]))
+        ]
+
+        if not settled_all.empty or not clv_all.empty:
+            ch1, ch2 = st.columns(2)
+            with ch1:
+                if not settled_all.empty:
+                    daily_curve = (
+                        settled_all.groupby("date", as_index=True)["calc_net"]
+                        .sum()
+                        .sort_index()
+                        .to_frame(name="Daily Net Units")
+                    )
+                    daily_curve["Cumulative Units"] = daily_curve["Daily Net Units"].cumsum()
+                    st.subheader("Cumulative Tracked P&L (Units)")
+                    st.line_chart(daily_curve)
+            with ch2:
+                if not clv_all.empty:
+                    clv_curve = (
+                        clv_all.groupby("date", as_index=True)["clv_pts"]
+                        .mean()
+                        .sort_index()
+                        .to_frame(name="Daily Avg CLV (pts)")
+                    )
+                    clv_curve["Cumulative Avg CLV (pts)"] = (
+                        clv_all.sort_values("date")
+                        .groupby("date")["clv_pts"]
+                        .agg(["sum", "count"])
+                        .sort_index()
+                        .cumsum()
+                        .eval("sum / count")
+                    )
+                    st.subheader("Closing Line Value Trend (pts)")
+                    st.line_chart(clv_curve)
+
+        dl_col, clr_col = st.columns([2, 1])
+        with dl_col:
+            st.download_button(
+                "Download Full Tracker CSV (with Open/Close & CLV)",
+                data=tracker_df.to_csv(index=False).encode("utf-8"),
+                file_name="cbb_daily_tracker.csv",
+                mime="text/csv",
+            )
+        with clr_col:
+            if st.button(f"Clear {track_date_str} from Log", use_container_width=True):
+                remaining = tracker_df[tracker_df["date"] != track_date_str]
+                _save_tracker_log(remaining)
+                st.rerun()
+
+# ---------------------------------------------------------------------------
+# Tab 3: Custom Matchup Simulator
+# ---------------------------------------------------------------------------
+with tab_matchup:
+    if len(team_names) >= 2:
+        c1, c2, c3, c4 = st.columns([3, 3, 2, 2])
+        with c1:
+            away_sel = st.selectbox("Away Team", team_names, index=0)
+        with c2:
+            home_sel = st.selectbox("Home Team", team_names, index=1)
+        with c3:
+            neutral_sel = st.checkbox("Neutral Court", value=False)
+        with c4:
+            manual_spread_str = st.text_input(
+                "Market Home Spread (optional)", placeholder="e.g. -4.5"
+            )
+
+        manual_hp = None
+        if manual_spread_str.strip():
+            try:
+                manual_hp = float(manual_spread_str.strip())
+            except ValueError:
+                st.warning("Enter a numeric spread from the home team's perspective (e.g., -4.5).")
+
+        h_row = team_by_name[home_sel]
+        a_row = team_by_name[away_sel]
+        sim_date = today_et
+
+        final_sp, raw_sp, h_prob, mode_lbl = predict_matchup_rows(
+            h_row=h_row,
+            a_row=a_row,
+            margin_model=margin_model,
+            win_model=win_model,
+            neutral_site=neutral_sel,
+            game_date=sim_date,
+            home_point=manual_hp,
+            residual_bundle=residual_bundle,
+            use_market_prior=use_market_prior,
+        )
+        mkt_str, edge_str, sim_abs_edge = format_market_and_edge(
+            home_sel, away_sel, final_sp, manual_hp
+        )
+        sim_grade, sim_units, _ = evaluate_bet_signal(
+            abs_edge=sim_abs_edge,
+            has_line=(manual_hp is not None),
+            mode_label=mode_lbl,
+            home_point=manual_hp,
+            pred_spread=final_sp,
+        )
+
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            render_card(
+                "Projected Spread",
+                html.escape(format_spread_text(home_sel, away_sel, final_sp)),
+                f"Pure box-score: {format_spread_text(home_sel, away_sel, raw_sp)}",
+            )
+        with k2:
+            render_card(
+                f"{home_sel} Win Prob",
+                f"{h_prob:.1%}",
+                f"Fair ML: {prob_to_american_odds(h_prob)}",
+            )
+        with k3:
+            render_card(
+                f"{away_sel} Win Prob",
+                f"{1.0 - h_prob:.1%}",
+                f"Fair ML: {prob_to_american_odds(1.0 - h_prob)}",
+            )
+        with k4:
+            render_card(
+                "Market Edge & Signal",
+                html.escape(f"{edge_str} • {sim_grade}"),
+                f"Market: {mkt_str} • 1/4 Kelly: {sim_units} ({mode_lbl})",
+            )
+
+        st.subheader("Opponent-Adjusted Four Factors & Efficiency")
+        comp_df = build_comparison_table(h_row, a_row, game_date=sim_date)
+        st.dataframe(comp_df, use_container_width=True, hide_index=True)
+
+# ---------------------------------------------------------------------------
+# Tab 4: Holdout Validation Metrics
+# ---------------------------------------------------------------------------
+with tab_perf:
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        render_card(
+            f"{metrics['eval_season']} Holdout MAE",
+            f"{metrics['mae']:.2f} pts",
+            f"RMSE: {metrics['rmse']:.2f} pts ({metrics['test_games']:,} games)",
+        )
+    with m2:
+        render_card(
+            "Straight-Up Accuracy",
+            f"{metrics['accuracy']:.1%}",
+            f"Brier Score: {metrics['brier']:.4f}",
+        )
+    with m3:
+        render_card(
+            "Log Loss & Tail Calibration",
+            f"{metrics['log_loss']:.4f}",
+            f"Slope: {metrics['scale_factor']:.2f}x • Tail γ: +{metrics['tail_gamma']:.4f}",
+        )
+    with m4:
+        render_card(
+            "Live Training Pool",
+            f"{metrics['live_train_games']:,} games",
+            f"Live Slope: {metrics['live_scale_factor']:.2f}x • Tail γ: +{metrics['live_tail_gamma']:.4f}",
+        )
+
+# END OF app.py
