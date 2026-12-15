@@ -1,5 +1,4 @@
 import io
-import re
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +12,9 @@ from sklearn.preprocessing import StandardScaler
 from urllib3.util.retry import Retry
 
 SDV_MBB_REPOS = (
-    "sportsdataverse/sportsdataverse-mbb-data",
-    "sportsdataverse/hoopR-mbb-data",
+    "sportsdataverse/hoopR-data",
+    "sportsdataverse/sportsdataverse-data",
+    "saiemgilani/hoopR-data",
 )
 
 LEAGUE_AVG_EFF = 105.0
@@ -136,7 +136,7 @@ def _download_single_season_box(
 
     candidate_urls: list[tuple[str, str]] = []
 
-    # 1. Direct GitHub release CDN URLs first (bypasses api.github.com 60 req/hr IP limit)
+    # 1. Direct GitHub release CDN URLs first (avoids api.github.com 60 req/hr IP rate limit)
     for repo in SDV_MBB_REPOS:
         for tag in tags:
             for ext in extensions:
@@ -144,7 +144,7 @@ def _download_single_season_box(
                     url = f"https://github.com/{repo}/releases/download/{tag}/{prefix}_{season}{ext}"
                     candidate_urls.append((ext, url))
 
-    # 2. Fallback to GitHub Release API asset maps if direct URLs miss
+    # 2. Fallback to GitHub Release API asset maps
     for repo in SDV_MBB_REPOS:
         for tag in tags:
             key = (repo, tag)
@@ -190,7 +190,7 @@ def _download_single_season_box(
 def load_seasons(seasons: list[int]) -> pd.DataFrame:
     """
     Download SportsDataverse team box scores for `seasons`.
-    Skips seasons not yet uploaded (e.g. an early-season future year) rather than
+    Skips seasons not yet uploaded (such as an early-season future year) rather than
     crashing the entire pipeline; raises RuntimeError only if zero seasons load.
     """
     session = _build_http_session()
@@ -216,7 +216,7 @@ def load_seasons(seasons: list[int]) -> pd.DataFrame:
         detail = "; ".join(f"{s}: {msg}" for s, msg in errors.items())
         raise RuntimeError(
             f"Unable to download SportsDataverse team box scores for {seasons}. "
-            f"Parquet engine available={has_parquet}. Details: {detail}"
+            f"Parquet engine installed={has_parquet}. Details: {detail}"
         )
 
     combined = pd.concat(frames, ignore_index=True)
@@ -265,7 +265,7 @@ def engineer_team_rolling_features(
     tdf["team_id"] = pd.to_numeric(_pick_col(df, ("team_id",)), errors="coerce").astype("Int64")
 
     raw_date = _pick_col(df, ("game_date", "game_date_time", "date"))
-    tdf["game_date"] = pd.to_datetime(raw_date, errors="coerce").dt.tz_localize(None)
+    tdf["game_date"] = pd.to_datetime(raw_date, errors="coerce", utc=True).dt.tz_localize(None)
 
     name_series = _pick_col(
         df,
@@ -279,7 +279,12 @@ def engineer_team_rolling_features(
     )
     tdf["team_name"] = name_series.fillna("Unknown").astype(str).str.strip()
 
-    ha_series = _pick_col(df, ("team_home_away", "home_away"), default="").astype(str).str.lower().str.strip()
+    ha_series = (
+        _pick_col(df, ("team_home_away", "home_away"), default="")
+        .astype(str)
+        .str.lower()
+        .str.strip()
+    )
     tdf["is_home"] = ha_series == "home"
 
     if "neutral_site" in df.columns:
@@ -405,7 +410,9 @@ def engineer_team_rolling_features(
     for src_col, (dst_col, default_val) in roll_map.items():
         ewm_post = grp[src_col].transform(lambda s: s.ewm(span=ewm_span, adjust=False).mean())
         post_roll_cols[dst_col] = ewm_post
-        paired[dst_col] = ewm_post.groupby([paired["season"], paired["team_id"]]).shift(1).fillna(default_val)
+        paired[dst_col] = (
+            ewm_post.groupby([paired["season"], paired["team_id"]]).shift(1).fillna(default_val)
+        )
 
     # Strictly causal opponent-adjusted efficiency with preseason prior decay
     prior_off_by_team_season: dict[tuple[int, int], float] = {}
@@ -423,7 +430,6 @@ def engineer_team_rolling_features(
             prior_def_by_team_season.get((s, int(tid)), LEAGUE_AVG_EFF) for tid in sdf["team_id"]
         ]
 
-        # Initialize pre-game ratings from regressed prior-season ratings
         sdf["adj_off_eff"] = sdf["prior_off"]
         sdf["adj_def_eff"] = sdf["prior_def"]
 
@@ -439,10 +445,6 @@ def engineer_team_rolling_features(
                     "adj_def_eff": "opp_pre_def",
                 }
             )
-            tmp = sdf[["game_id", "team_id", "raw_off_eff", "raw_def_eff"]].merge(
-                opp_ratings, on=["game_id", "team_id"], how="left"
-            )
-            # Note: merge on (game_id, opp_id)
             tmp = sdf[["game_id", "team_id", "opp_id", "raw_off_eff", "raw_def_eff"]].merge(
                 opp_ratings, on=["game_id", "opp_id"], how="left"
             )
@@ -473,7 +475,6 @@ def engineer_team_rolling_features(
 
         sdf["adj_net_eff"] = sdf["adj_off_eff"] - sdf["adj_def_eff"]
 
-        # Store regressed end-of-season ratings as priors for season s + 1
         end_rows = sdf.groupby("team_id", as_index=False).last()
         for _, er in end_rows.iterrows():
             tid = int(er["team_id"])
@@ -481,7 +482,6 @@ def engineer_team_rolling_features(
             w_end = gp_end / (gp_end + max(float(prior_weight), 0.0) + 1e-9)
             final_off = w_end * float(er["_post_off_eff"]) + (1.0 - w_end) * float(er["prior_off"])
             final_def = w_end * float(er["_post_def_eff"]) + (1.0 - w_end) * float(er["prior_def"])
-            # 35% offseason mean reversion
             prior_off_by_team_season[(s + 1, tid)] = 0.65 * final_off + 0.35 * LEAGUE_AVG_EFF
             prior_def_by_team_season[(s + 1, tid)] = 0.65 * final_def + 0.35 * LEAGUE_AVG_EFF
 
@@ -489,13 +489,14 @@ def engineer_team_rolling_features(
 
     rolled = pd.concat(season_frames, ignore_index=True)
 
-    # Build post-game latest_stats per (season, team_id) for live slate & simulator
     for dst_col, post_series in post_roll_cols.items():
         rolled[f"_post_{dst_col}"] = post_series.to_numpy()
 
-    latest_grp = rolled.sort_values(["season", "team_id", "game_date", "game_id"]).groupby(
-        ["season", "team_id"], as_index=False
-    ).last()
+    latest_grp = (
+        rolled.sort_values(["season", "team_id", "game_date", "game_id"])
+        .groupby(["season", "team_id"], as_index=False)
+        .last()
+    )
 
     latest_stats = pd.DataFrame(
         {
@@ -541,7 +542,6 @@ def build_matchups_with_elo(
     home_df = df[df["is_home"]].copy()
     away_df = df[~df["is_home"]].copy()
 
-    # Fallback if a neutral-site game had neither team tagged as "home"
     matched_ids = set(home_df["game_id"]) & set(away_df["game_id"])
     unmatched = df[~df["game_id"].isin(matched_ids)].sort_values(["game_id", "team_id"])
     if not unmatched.empty:
@@ -563,7 +563,6 @@ def build_matchups_with_elo(
     m = m[m["team_id_home"] != m["team_id_away"]].copy()
     m = m.sort_values(["season", "game_date_home", "game_id"]).reset_index(drop=True)
 
-    # Sequential causal Elo updates across seasons
     elos: dict[int, float] = {}
     last_season_seen: int | None = None
     elo_home_pre = np.empty(len(m), dtype=float)
@@ -703,7 +702,13 @@ class CalibratedMarginModel:
     large favorites are not compressed toward zero by L2 regularization.
     """
 
-    def __init__(self, pipe: Pipeline, feature_cols: list[str], scale_factor: float = 1.0, tail_gamma: float = 0.0):
+    def __init__(
+        self,
+        pipe: Pipeline,
+        feature_cols: list[str],
+        scale_factor: float = 1.0,
+        tail_gamma: float = 0.0,
+    ):
         self.pipe = pipe
         self.feature_names_in_ = np.array(feature_cols)
         self.alpha_ = float(pipe.named_steps["ridge"].alpha_)
@@ -734,7 +739,6 @@ def fit_calibrated_margin_model(
     pipe = Pipeline([("scaler", StandardScaler()), ("ridge", RidgeCV(alphas=alphas))])
     pipe.fit(X, y, ridge__sample_weight=w)
 
-    # Out-of-fold slope & tail calibration
     scale_factor = 1.04
     tail_gamma = 0.0
     if len(train) >= 200:
@@ -799,7 +803,9 @@ def archive_closing_spreads(snapshot: dict[str, dict], archive_path: Path) -> No
     else:
         combined = new_df
 
-    combined["game_id"] = combined["game_id"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+    combined["game_id"] = (
+        combined["game_id"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+    )
     combined = combined.drop_duplicates(subset=["game_id"], keep="last").reset_index(drop=True)
     try:
         combined.to_csv(archive_path, index=False)
@@ -877,8 +883,10 @@ def predict_with_market_prior(
         cols = residual_bundle["feature_cols"]
         X_row = pd.DataFrame([{c: feat_dict.get(c, 0.0) for c in cols}])[cols]
         pred_resid = float(np.clip(residual_bundle["pipe"].predict(X_row)[0], -4.5, 4.5))
-        return vegas_home_margin + pred_resid, f"Market + Residual Ridge ({residual_bundle['n_samples']}g)"
+        return (
+            vegas_home_margin + pred_resid,
+            f"Market + Residual Ridge ({residual_bundle['n_samples']}g)",
+        )
 
-    # De-biased blend: preserve 72% market prior + 28% box-score projection without compressing big spreads
     blended = 0.72 * vegas_home_margin + 0.28 * float(raw_margin_pred)
     return float(blended), "Market Prior Blend"
